@@ -1284,7 +1284,7 @@ def publish_prerelease(dist_dir, channel, version, tag, commit, repo, sleep_fn=t
             gh_api(f"repos/{repo}/releases/{draft['id']}", method="DELETE", allow_statuses=(404,))
 
         if remote_tag_sha is None:
-            status, _ = gh_api(
+            status, create_body = gh_api(
                 f"repos/{repo}/git/refs",
                 method="POST",
                 payload={"ref": f"refs/tags/{tag}", "sha": commit},
@@ -1292,6 +1292,10 @@ def publish_prerelease(dist_dir, channel, version, tag, commit, repo, sleep_fn=t
             )
             if status == 422:
                 raced_sha = resolve_remote_tag_commit(repo, tag)
+                if raced_sha is None:
+                    detail = redact_secrets(create_body.get("message", "")) if isinstance(create_body, dict) else ""
+                    suffix = f": {detail}" if detail else ""
+                    raise ReleaseError(f"GitHub API POST repos/{repo}/git/refs failed (HTTP 422{suffix})")
                 require(
                     raced_sha == commit,
                     f"Tag {tag} creation raced and points to {raced_sha!r}, not {commit!r}",
@@ -1310,6 +1314,36 @@ def publish_prerelease(dist_dir, channel, version, tag, commit, repo, sleep_fn=t
             "--notes", notes,
             "--repo", repo,
         ])
+
+        # Verify the uploaded draft's tag provenance and complete remote asset digests/sizes/states
+        # BEFORE making the release public so corrupted uploads are never published.
+        pre_publish_tag_sha = resolve_remote_tag_commit(repo, tag)
+        require(
+            pre_publish_tag_sha == commit,
+            f"Pre-publish tag {tag} resolved to {pre_publish_tag_sha!r}, expected {commit!r}",
+        )
+        draft_matches = []
+        for attempt in range(3):
+            draft_matches = [
+                r for r in list_all_releases(repo)
+                if (r.get("tag_name") or "") == tag and r.get("draft") is True
+            ]
+            if draft_matches:
+                break
+            if attempt < 2:
+                sleep_fn(1.0 * (attempt + 1))
+        require(
+            len(draft_matches) == 1,
+            f"Expected exactly 1 uploaded draft release for {tag} before publishing (found {len(draft_matches)})",
+        )
+        uploaded_draft = draft_matches[0]
+        require(uploaded_draft.get("prerelease") is True, f"Uploaded draft {tag} is not marked prerelease")
+        require(
+            uploaded_draft.get("target_commitish") == commit,
+            f"Uploaded draft {tag} targets {uploaded_draft.get('target_commitish')!r}, not {commit!r}",
+        )
+        verify_remote_release_assets(uploaded_draft, verified_files)
+
         run_gh([
             "release", "edit", tag,
             "--draft=false",
@@ -1379,11 +1413,12 @@ def select_releases_to_prune(releases, channel, keep=10, protect_tag=None):
             _, _, major, minor, patch, yyyymmdd, run_number = parse_prerelease_tag(tag, expected_channel=channel)
         except ReleaseError:
             continue
-        rank = (release_timestamp_epoch(rel), yyyymmdd, run_number, major, minor, patch, rid)
+        rank = (yyyymmdd, run_number, major, minor, patch, release_timestamp_epoch(rel), rid)
         matched.append((rank, rel))
 
-    # Rank strictly by newest publication/version independently of protect_tag so an older rerun
-    # can never demote or prune one of the true newest `keep` releases.
+    # Rank strictly by immutable prerelease identity (date, run_number, semver) independently of
+    # protect_tag and published_at so retrying an older cancelled/failed run (which receives a fresh
+    # published_at) can never demote or prune one of the true newest `keep` releases.
     matched.sort(key=lambda pair: pair[0], reverse=True)
     ordered = [rel for _, rel in matched]
     kept = list(ordered[:keep])
@@ -1442,23 +1477,23 @@ def select_stale_drafts_to_prune(releases, channel, protect_tag=None):
 
 def select_orphan_tags_to_prune(tags, active_release_tags, channel, protect_tag=None):
     require(channel in PRERELEASE_CHANNELS, f"Prune channel must be one of {PRERELEASE_CHANNELS}: {channel!r}")
-    p_bound = None
-    if protect_tag is not None:
-        _, _, _, _, _, p_date, p_run = parse_prerelease_tag(protect_tag, expected_channel=channel)
-        p_bound = (p_date, p_run)
+    if protect_tag is None:
+        return []
+    _, _, _, _, _, p_date, p_run = parse_prerelease_tag(protect_tag, expected_channel=channel)
+    p_bound = (p_date, p_run)
 
     candidates = []
     for item in tags:
         name = item.get("name") if isinstance(item, dict) else item
         if not isinstance(name, str) or not name or name.startswith("v"):
             continue
-        if name in active_release_tags or (protect_tag is not None and name == protect_tag):
+        if name in active_release_tags or name == protect_tag:
             continue
         try:
             _, _, major, minor, patch, t_date, t_run = parse_prerelease_tag(name, expected_channel=channel)
         except ReleaseError:
             continue
-        if p_bound is not None and (t_date, t_run) >= p_bound:
+        if (t_date, t_run) >= p_bound:
             continue
         candidates.append(((t_date, t_run, major, minor, patch, name), name))
 
@@ -1466,8 +1501,7 @@ def select_orphan_tags_to_prune(tags, active_release_tags, channel, protect_tag=
     result = [name for _, name in candidates]
     for name in result:
         require(not name.startswith("v") and name not in active_release_tags, f"Refusing to delete active/stable tag: {name}")
-        if protect_tag is not None:
-            require(name != protect_tag, f"Refusing to delete protected tag: {name}")
+        require(name != protect_tag, f"Refusing to delete protected tag: {name}")
         parse_prerelease_tag(name, expected_channel=channel)
     return result
 
@@ -1575,9 +1609,10 @@ def prune_track(repo, channel, keep=10, protect_tag=None, dry_run=False, sleep_f
         # Live re-check before deleting: guard against pagination boundary shifts from concurrent runs.
         encoded = urllib.parse.quote(orphan_tag, safe="")
         status, _ = gh_api(f"repos/{repo}/releases/tags/{encoded}", allow_statuses=(404,))
-        if status == 200:
-            print(f"Skipping tag {orphan_tag}: live release exists on re-check")
+        if status != 404:
+            print(f"Skipping tag {orphan_tag}: live release check returned HTTP {status}")
             continue
+        require(status == 404, f"Refusing to delete tag {orphan_tag} without confirmed HTTP 404")
         delete_tag_with_retry(repo, orphan_tag, channel=channel, sleep_fn=sleep_fn)
         pruned_orphans.append(orphan_tag)
         print(f"Pruned orphan {channel} tag {orphan_tag}")

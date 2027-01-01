@@ -88,7 +88,7 @@ All release tracks run full multi-OS CI verification (`go vet`, `go test -race` 
 | **Nightly** | `.github/workflows/prerelease.yml` | Manual force-push to pointer branch `nightly` or `workflow_dispatch` on `--ref nightly` | `0.0.0-nightly.YYYYMMDD.<run_number>` / `nightly-<version>` | Full **8** archives + `manifest.json` + `SHA256SUMS.txt` | GitHub **prerelease** (`--latest=false`, never touches `/releases/latest`); keeps newest **10** `nightly-*` prereleases |
 | **Canary** | `.github/workflows/prerelease.yml` | Manual force-push to pointer branch `canary` or `workflow_dispatch` on `--ref canary` | `0.0.0-canary.YYYYMMDD.<run_number>` / `canary-<version>` | Fast **5** archives (`noli-container-broker` for `darwin-arm64`, `linux-amd64`, `windows-amd64` + `noli-bridge` for `linux-arm64`, `linux-amd64`) + `manifest.json` + `SHA256SUMS.txt` | GitHub **prerelease** (`--latest=false`, never touches `/releases/latest`); keeps newest **10** `canary-*` prereleases |
 
-There are **no** auto-builds on `staging` pushes and **no** nightly cron schedules. Prerelease runs use per-track concurrency (`cancel-in-progress: true` scoped to `refs/heads/canary` or `refs/heads/nightly`) so rapid pointer pushes supersede in-flight runs on the same track without interfering with the other track.
+There are **no** automatic prerelease builds on `staging` pushes (ordinary CI still runs via `.github/workflows/ci.yml`) and **no** nightly cron schedules. Prerelease runs use per-track concurrency (`cancel-in-progress: true` scoped to `refs/heads/canary` or `refs/heads/nightly`) so rapid pointer pushes supersede in-flight runs on the same track without interfering with the other track.
 
 ### Triggering Canary & Nightly Prereleases
 

@@ -107,6 +107,7 @@ jobs:
           name: prerelease-dist
           path: dist/
           retention-days: 7
+          overwrite: true
 
   smoke:
     name: Smoke Test (${{ matrix.target }})

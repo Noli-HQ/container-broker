@@ -444,6 +444,31 @@ class ReleaseBuildTests(unittest.TestCase):
                 SAMPLE_COMMIT,
             )
 
+    def test_gh_api_direct_http_status_and_redaction(self):
+        # allow_statuses=(404,) succeeds even when `gh api -i` exits non-zero.
+        fake_404 = mock.Mock(
+            returncode=1,
+            stdout=b'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{"message":"Not Found"}',
+            stderr=b"gh: Not Found (HTTP 404)",
+        )
+        with mock.patch.object(build.subprocess, "run", return_value=fake_404):
+            status, body = build.gh_api("repos/Noli-HQ/container-broker/git/ref/tags/missing", allow_statuses=(404,))
+            self.assertEqual(status, 404)
+            self.assertEqual(body, {"message": "Not Found"})
+
+        # Non-allowed 403 fails closed with redacted message.
+        fake_403 = mock.Mock(
+            returncode=1,
+            stdout=b'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible token secret-val-999"}',
+            stderr=b"",
+        )
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "secret-val-999"}), \
+             mock.patch.object(build.subprocess, "run", return_value=fake_403):
+            with self.assertRaises(build.ReleaseError) as ctx:
+                build.gh_api("repos/Noli-HQ/container-broker/git/refs", method="POST", payload={"ref": "x", "sha": SAMPLE_COMMIT})
+            self.assertIn("HTTP 403", str(ctx.exception))
+            self.assertNotIn("secret-val-999", str(ctx.exception))
+
     def test_publish_prerelease_fresh_and_recovery_and_guards(self):
         tag = "canary-0.0.0-canary.20270101.3"
         version = "0.0.0-canary.20270101.3"
@@ -452,33 +477,49 @@ class ReleaseBuildTests(unittest.TestCase):
             expected_assets = make_remote_assets_from_dist(tmp)
 
             # 1. Fresh publish: tag created, draft created with --verify-tag & 5-target notes,
-            #    edited to published, post-publish retries past 1 transient 404.
+            #    draft verified remotely BEFORE edit --draft=false, post-publish retries past 1 transient 404.
             calls = []
             gh_calls = []
-            tag_created = {"done": False}
-            post_checks = {"count": 0}
+            state = {"tag_created": False, "draft_created": False, "published": False, "post_checks": 0}
 
             def fake_api(endpoint, method="GET", payload=None, allow_statuses=(), env=None):
                 calls.append((method, endpoint, payload))
                 if method == "GET" and "/git/ref/tags/" in endpoint:
-                    if not tag_created["done"]:
+                    if not state["tag_created"]:
                         return 404, {"message": "Not Found"}
                     return 200, {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": SAMPLE_COMMIT}}
                 if method == "GET" and "/releases?" in endpoint:
+                    if state["draft_created"] and not state["published"]:
+                        return 200, [{
+                            "id": 99,
+                            "tag_name": tag,
+                            "draft": True,
+                            "prerelease": True,
+                            "target_commitish": SAMPLE_COMMIT,
+                            "assets": expected_assets,
+                        }]
                     return 200, []
                 if method == "POST" and endpoint.endswith("/git/refs"):
                     self.assertEqual(payload, {"ref": f"refs/tags/{tag}", "sha": SAMPLE_COMMIT})
-                    tag_created["done"] = True
+                    state["tag_created"] = True
                     return 201, {"ref": f"refs/tags/{tag}"}
                 if method == "GET" and "/releases/tags/" in endpoint:
-                    post_checks["count"] += 1
-                    if post_checks["count"] == 1:
+                    state["post_checks"] += 1
+                    if state["post_checks"] == 1:
                         return 404, {"message": "Not Found"}
                     return 200, {"id": 99, "tag_name": tag, "draft": False, "prerelease": True, "assets": expected_assets}
                 raise AssertionError(f"Unexpected gh_api call: {method} {endpoint}")
 
+            def fake_run_gh(args):
+                gh_calls.append(args)
+                if args[:2] == ["release", "create"]:
+                    state["draft_created"] = True
+                elif args[:2] == ["release", "edit"]:
+                    state["published"] = True
+                return ""
+
             with mock.patch.object(build, "gh_api", side_effect=fake_api), \
-                 mock.patch.object(build, "run_gh", side_effect=lambda a: gh_calls.append(a) or ""):
+                 mock.patch.object(build, "run_gh", side_effect=fake_run_gh):
                 build.publish_prerelease(tmp, "canary", version, tag, SAMPLE_COMMIT, "Noli-HQ/container-broker", sleep_fn=lambda _: None)
 
             self.assertEqual(len(gh_calls), 2)
@@ -490,10 +531,96 @@ class ReleaseBuildTests(unittest.TestCase):
             self.assertIn("darwin-arm64, linux-amd64, windows-amd64", notes_val)
             self.assertEqual(gh_calls[1][:3], ["release", "edit", tag])
 
+            # 1b. Regression test (Council 2 Blocker #1): corrupted draft asset digest MUST block
+            #     `gh release edit --draft=false` so the unverified release is never made public.
+            bad_draft_assets = [dict(a) for a in expected_assets]
+            bad_draft_assets[0]["digest"] = "sha256:" + ("f" * 64)
+            bad_gh_calls = []
+            bad_state = {"tag_created": False, "draft_created": False}
+
+            def fake_bad_draft_api(endpoint, method="GET", payload=None, **_kwargs):
+                if method == "GET" and "/git/ref/tags/" in endpoint:
+                    if not bad_state["tag_created"]:
+                        return 404, {"message": "Not Found"}
+                    return 200, {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": SAMPLE_COMMIT}}
+                if method == "GET" and "/releases?" in endpoint:
+                    if bad_state["draft_created"]:
+                        return 200, [{
+                            "id": 101,
+                            "tag_name": tag,
+                            "draft": True,
+                            "prerelease": True,
+                            "target_commitish": SAMPLE_COMMIT,
+                            "assets": bad_draft_assets,
+                        }]
+                    return 200, []
+                if method == "POST" and endpoint.endswith("/git/refs"):
+                    bad_state["tag_created"] = True
+                    return 201, {"ref": f"refs/tags/{tag}"}
+                raise AssertionError(f"Unexpected call: {method} {endpoint}")
+
+            def fake_bad_run_gh(args):
+                bad_gh_calls.append(args)
+                if args[:2] == ["release", "create"]:
+                    bad_state["draft_created"] = True
+                return ""
+
+            with mock.patch.object(build, "gh_api", side_effect=fake_bad_draft_api), \
+                 mock.patch.object(build, "run_gh", side_effect=fake_bad_run_gh):
+                with self.assertRaises(build.ReleaseError):
+                    build.publish_prerelease(tmp, "canary", version, tag, SAMPLE_COMMIT, "Noli-HQ/container-broker", sleep_fn=lambda _: None)
+            self.assertEqual([c[:2] for c in bad_gh_calls], [["release", "create"]])
+
             # 2. Pre-existing remote tag pointing to a different commit fails closed immediately.
             with mock.patch.object(build, "resolve_remote_tag_commit", return_value=OTHER_COMMIT):
                 with self.assertRaises(build.ReleaseError):
                     build.publish_prerelease(tmp, "canary", version, tag, SAMPLE_COMMIT, "Noli-HQ/container-broker", sleep_fn=lambda _: None)
+
+            # 2b. POST /git/refs 422 race: succeeds if tag resolves to same commit; fails if different commit;
+            #     surfaces redacted GitHub API message when tag is still absent (e.g. ruleset rejection).
+            for scenario, raced_sha, should_succeed, expected_msg in (
+                ("same_sha", SAMPLE_COMMIT, True, None),
+                ("other_sha", OTHER_COMMIT, False, "raced and points to"),
+                ("not_created", None, False, "Tag protected by ruleset"),
+            ):
+                race_state = {"posted": False, "draft_created": False}
+
+                def fake_race_api(endpoint, method="GET", payload=None, **_kwargs):
+                    if method == "GET" and "/git/ref/tags/" in endpoint:
+                        if not race_state["posted"] or raced_sha is None:
+                            return 404, {"message": "Not Found"}
+                        return 200, {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": raced_sha}}
+                    if method == "GET" and "/releases?" in endpoint:
+                        if race_state["draft_created"]:
+                            return 200, [{
+                                "id": 102,
+                                "tag_name": tag,
+                                "draft": True,
+                                "prerelease": True,
+                                "target_commitish": SAMPLE_COMMIT,
+                                "assets": expected_assets,
+                            }]
+                        return 200, []
+                    if method == "POST" and endpoint.endswith("/git/refs"):
+                        race_state["posted"] = True
+                        return 422, {"message": "Tag protected by ruleset"}
+                    if method == "GET" and "/releases/tags/" in endpoint:
+                        return 200, {"id": 102, "tag_name": tag, "draft": False, "prerelease": True, "assets": expected_assets}
+                    raise AssertionError(f"Unexpected call ({scenario}): {method} {endpoint}")
+
+                def fake_race_gh(args):
+                    if args[:2] == ["release", "create"]:
+                        race_state["draft_created"] = True
+                    return ""
+
+                with mock.patch.object(build, "gh_api", side_effect=fake_race_api), \
+                     mock.patch.object(build, "run_gh", side_effect=fake_race_gh):
+                    if should_succeed:
+                        build.publish_prerelease(tmp, "canary", version, tag, SAMPLE_COMMIT, "Noli-HQ/container-broker", sleep_fn=lambda _: None)
+                    else:
+                        with self.assertRaises(build.ReleaseError) as ctx:
+                            build.publish_prerelease(tmp, "canary", version, tag, SAMPLE_COMMIT, "Noli-HQ/container-broker", sleep_fn=lambda _: None)
+                        self.assertIn(expected_msg, str(ctx.exception))
 
             # 3. Existing published release recovery succeeds ONLY when tag + prerelease + asset digests match,
             #    and fails closed when any asset digest or state mismatches.
@@ -524,14 +651,18 @@ class ReleaseBuildTests(unittest.TestCase):
                 with self.assertRaises(build.ReleaseError):
                     build.publish_prerelease(tmp, "canary", version, tag, SAMPLE_COMMIT, "Noli-HQ/container-broker", sleep_fn=lambda _: None)
 
-            # 4. Existing stale draft for same commit is deleted cleanly before recreating.
+            # 4. Existing stale draft for same commit is deleted cleanly before recreating;
+            #    stale draft targeting a different commit fails closed.
             deleted_drafts = []
             recreate_calls = []
+            draft_state = {"recreated": False}
 
             def fake_draft_api(endpoint, method="GET", payload=None, **_kwargs):
                 if "/git/ref/tags/" in endpoint:
                     return 200, {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": SAMPLE_COMMIT}}
                 if "/releases?" in endpoint:
+                    if draft_state["recreated"]:
+                        return 200, [{"id": 78, "tag_name": tag, "draft": True, "prerelease": True, "target_commitish": SAMPLE_COMMIT, "assets": expected_assets}]
                     return 200, [{"id": 77, "tag_name": tag, "draft": True, "prerelease": True, "target_commitish": SAMPLE_COMMIT, "assets": []}]
                 if method == "DELETE" and endpoint.endswith("/releases/77"):
                     deleted_drafts.append(77)
@@ -540,11 +671,33 @@ class ReleaseBuildTests(unittest.TestCase):
                     return 200, {"id": 78, "tag_name": tag, "draft": False, "prerelease": True, "assets": expected_assets}
                 raise AssertionError(f"Unexpected call: {method} {endpoint}")
 
+            def fake_recreate_gh(args):
+                recreate_calls.append(args)
+                if args[:2] == ["release", "create"]:
+                    draft_state["recreated"] = True
+                return ""
+
             with mock.patch.object(build, "gh_api", side_effect=fake_draft_api), \
-                 mock.patch.object(build, "run_gh", side_effect=lambda a: recreate_calls.append(a) or ""):
+                 mock.patch.object(build, "run_gh", side_effect=fake_recreate_gh):
                 build.publish_prerelease(tmp, "canary", version, tag, SAMPLE_COMMIT, "Noli-HQ/container-broker", sleep_fn=lambda _: None)
             self.assertEqual(deleted_drafts, [77])
             self.assertEqual(len(recreate_calls), 2)
+
+            def fake_wrong_commit_draft(endpoint, method="GET", **_kwargs):
+                if "/git/ref/tags/" in endpoint:
+                    return 404, {"message": "Not Found"}
+                if "/releases?" in endpoint:
+                    return 200, [{"id": 88, "tag_name": tag, "draft": True, "prerelease": True, "target_commitish": OTHER_COMMIT, "assets": []}]
+                raise AssertionError(f"Unexpected call: {method} {endpoint}")
+
+            with mock.patch.object(build, "gh_api", side_effect=fake_wrong_commit_draft):
+                with self.assertRaises(build.ReleaseError):
+                    build.publish_prerelease(tmp, "canary", version, tag, SAMPLE_COMMIT, "Noli-HQ/container-broker", sleep_fn=lambda _: None)
+
+        # 5. Nightly release notes describe the full 8-target matrix.
+        nightly_notes = build.build_prerelease_notes("nightly", "0.0.0-nightly.20270101.5", SAMPLE_COMMIT)
+        self.assertIn("darwin/linux/windows x arm64/amd64", nightly_notes)
+        self.assertIn("linux x arm64/amd64", nightly_notes)
 
     def test_select_releases_to_prune_boundaries_and_rerun_protection(self):
         # 12 canary releases (including .9 vs .10 same-second tie) + nightly + v* stable + v*-rc prerelease + drafts.
@@ -572,10 +725,16 @@ class ReleaseBuildTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in kept], [12, 11, 10, 9, 8, 7, 6, 5, 4, 3])
         self.assertEqual([r["id"] for r in to_prune], [2, 1])
 
-        # Regression test (Council 2 Blocker #2): 11 newer releases exist + an older run (#1) is retried
-        # as protect_tag -> ALL 10 true newest releases (12..3) stay kept, #1 stays protected, #2 is pruned.
+        # Regression test (Council 1 Blocker B1 & Council 2 Blocker #2):
+        # 11 newer releases exist + an older cancelled run (#1) is retried later so it receives
+        # the NEWEST published_at timestamp (2027-01-05) -> ALL 10 true newest releases (12..3)
+        # MUST still be kept (run #3 is NOT evicted), protected #1 is kept, and #2 is pruned.
+        rerun_releases = [dict(r) for r in releases]
+        for r in rerun_releases:
+            if r["id"] == 1:
+                r["published_at"] = "2027-01-05T12:00:00Z"
         kept_rerun, prune_rerun = build.select_releases_to_prune(
-            releases, "canary", keep=10, protect_tag="canary-0.0.0-canary.20270101.1"
+            rerun_releases, "canary", keep=10, protect_tag="canary-0.0.0-canary.20270101.1"
         )
         self.assertEqual([r["id"] for r in kept_rerun], [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 1])
         self.assertEqual([r["id"] for r in prune_rerun], [2])
@@ -682,6 +841,30 @@ class ReleaseBuildTests(unittest.TestCase):
                 dry_run=True,
             )
         self.assertEqual(dry_deletes, [])
+
+        # Without protect_tag, Pass 1 prunes published releases beyond keep while Passes 2 & 3 skip
+        # stale drafts and orphan tags so manual prune cannot race an in-flight publish.
+        unprotected_deletes = []
+        with mock.patch.object(
+            build,
+            "gh_api",
+            side_effect=lambda ep, method="GET", **kw: (unprotected_deletes.append(ep), (204, None))[1] if method == "DELETE" else fake_api(ep, method=method, **kw),
+        ):
+            no_protect = build.prune_track(
+                "Noli-HQ/container-broker",
+                "canary",
+                keep=10,
+                protect_tag=None,
+                dry_run=False,
+                sleep_fn=lambda _: None,
+            )
+        self.assertEqual([r["tag_name"] for r in no_protect["pruned_releases"]], ["canary-0.0.0-canary.20270101.1"])
+        self.assertEqual(no_protect["pruned_drafts"], [])
+        self.assertEqual(no_protect["pruned_orphan_tags"], [])
+        self.assertEqual(unprotected_deletes, [
+            "repos/Noli-HQ/container-broker/releases/96",
+            "repos/Noli-HQ/container-broker/git/refs/tags/canary-0.0.0-canary.20270101.1",
+        ])
 
         # Generic 422 (not "Reference does not exist") fails closed.
         with mock.patch.object(build, "gh_api", return_value=(422, {"message": "Validation Failed"})):
