@@ -69,7 +69,8 @@ jobs:
           - target: windows-amd64
             runner: windows-2022
             check_bridge: false
-    runs-on: ${{ matrix.runner }}
+    # APPLE_SILICON_RUNNER (see ci.yml) moves macos-15 jobs to the owner's Mac for the owner's own runs.
+    runs-on: ${{ matrix.runner == 'macos-15' && github.actor == 'MelonSmasher' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.APPLE_SILICON_RUNNER && fromJSON(vars.APPLE_SILICON_RUNNER) || matrix.runner }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
