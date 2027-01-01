@@ -70,24 +70,64 @@ python3 scripts/release/build.py deps-check
 python3 scripts/release/build.py build --dry-run --out dist
 python3 scripts/release/build.py verify --dir dist
 
+# Dry-run the 5-artifact Canary subset locally
+python3 scripts/release/build.py build --dry-run --channel canary --out dist-canary
+python3 scripts/release/build.py verify --dir dist-canary --expected-channel canary
+
 # Run release script unit tests
 python3 -m unittest discover -v -s scripts/release -p '*_test.py'
 ```
 
-## Release Artifacts
+## Release Tracks & Artifacts
 
-Tagged releases (`v*.*.*`) run full multi-OS CI verification, cross-compile all 8 pure-Go `CGO_ENABLED=0` binaries with `-mod=readonly -trimpath -buildvcs=false -ldflags="-s -w -X main.version=<version>"`, smoke-test the built binaries on Ubuntu, macOS, and Windows, and publish deterministic assets to GitHub Releases:
+All release tracks run full multi-OS CI verification (`go vet`, `go test -race` on Unix, pure-Go tests on Windows, strict dependency audit via `build.py deps-check`, and cross-compile verification), build deterministic pure-Go `CGO_ENABLED=0` binaries with `-mod=readonly -trimpath -buildvcs=false -ldflags="-s -w -X main.version=<version>"`, and smoke-test the built binaries on Ubuntu (`linux-amd64` broker + bridge), macOS (`darwin-arm64`), and Windows (`windows-amd64`):
 
-- `noli-container-broker-darwin-arm64.tar.gz`
-- `noli-container-broker-darwin-amd64.tar.gz`
-- `noli-container-broker-linux-arm64.tar.gz`
-- `noli-container-broker-linux-amd64.tar.gz`
-- `noli-container-broker-windows-arm64.tar.gz`
-- `noli-container-broker-windows-amd64.tar.gz`
-- `noli-bridge-linux-arm64.tar.gz`
-- `noli-bridge-linux-amd64.tar.gz`
-- `manifest.json` — Deterministic release manifest (`schema_version`, `version`, `tag`, `source_commit`, `contracts`, and per-artifact archive/executable/license/notice SHA-256 digests and sizes) for lockfile pinning in `Noli-HQ/noli`.
-- `SHA256SUMS.txt` — SHA-256 checksums for all 8 archives and `manifest.json`.
+| Track | Workflow | Trigger | Version & Tag Format | Artifacts Published | GitHub Release & Retention |
+| --- | --- | --- | --- | --- | --- |
+| **Stable** | `.github/workflows/release.yml` | Push `v*.*.*` tag on `main` | `X.Y.Z` / `vX.Y.Z` | Full **8** archives (`noli-container-broker` × 6 + `noli-bridge` × 2) + `manifest.json` + `SHA256SUMS.txt` | Standard release (updates `/releases/latest` unless `-pre`); retained permanently |
+| **Nightly** | `.github/workflows/prerelease.yml` | Manual force-push to pointer branch `nightly` or `workflow_dispatch` on `--ref nightly` | `0.0.0-nightly.YYYYMMDD.<run_number>` / `nightly-<version>` | Full **8** archives + `manifest.json` + `SHA256SUMS.txt` | GitHub **prerelease** (`--latest=false`, never touches `/releases/latest`); keeps newest **10** `nightly-*` prereleases |
+| **Canary** | `.github/workflows/prerelease.yml` | Manual force-push to pointer branch `canary` or `workflow_dispatch` on `--ref canary` | `0.0.0-canary.YYYYMMDD.<run_number>` / `canary-<version>` | Fast **5** archives (`noli-container-broker` for `darwin-arm64`, `linux-amd64`, `windows-amd64` + `noli-bridge` for `linux-arm64`, `linux-amd64`) + `manifest.json` + `SHA256SUMS.txt` | GitHub **prerelease** (`--latest=false`, never touches `/releases/latest`); keeps newest **10** `canary-*` prereleases |
+
+There are **no** auto-builds on `staging` pushes and **no** nightly cron schedules. Prerelease runs use per-track concurrency (`cancel-in-progress: true` scoped to `refs/heads/canary` or `refs/heads/nightly`) so rapid pointer pushes supersede in-flight runs on the same track without interfering with the other track.
+
+### Triggering Canary & Nightly Prereleases
+
+```bash
+# Publish a Canary prerelease from origin/staging (or any test commit)
+git push --force origin origin/staging:refs/heads/canary
+
+# Publish a Nightly prerelease from origin/staging
+git push --force origin origin/staging:refs/heads/nightly
+
+# Manually trigger (or rebuild the same commit, since re-pushing the same SHA is a GitHub no-op)
+gh workflow run prerelease.yml --ref canary
+gh workflow run prerelease.yml --ref nightly
+
+# Preview pruning locally without modifying GitHub
+python3 scripts/release/build.py prune --channel canary --keep 10 --dry-run
+```
+
+### Prerelease Operational Notes
+
+- **SemVer ordering:** Prereleases default to base version `0.0.0` (constrained to `0.0.x`), which sorts strictly below all stable releases starting at `v0.0.1` (`0.0.x` sorts strictly below `v0.1.0+`). Compare prerelease versions only within a single track (`canary` vs `canary`, `nightly` vs `nightly`).
+- **Verification scope:** Both `canary` and `nightly` run the full `ci.yml` verification job (multi-OS tests, 8-target dependency audit, and cross-compile check) before packaging; `canary` packages and publishes only the 5-artifact subset (`darwin-arm64`, `linux-amd64`, `windows-amd64` brokers + both Linux bridges).
+- **Workflow prerequisites:** `workflow_dispatch` requires `.github/workflows/prerelease.yml` to exist on the default branch (`main`), and the commit pushed to `canary` or `nightly` must contain `prerelease.yml` and the compatible `scripts/release/build.py`. Commits containing `[skip ci]` in the head commit message suppress push triggers (use `workflow_dispatch` instead). If a pointer commit edits `.github/workflows/*` relative to `main`, land the workflow change on `main` first so `GITHUB_TOKEN` tag creation is not restricted.
+- **Trust boundary & rulesets:** Only the `publish` job receives `contents: write` (`verify`, `build`, and `smoke` stay `contents: read`), and pointer-branch pushes execute that commit's workflow. Restrict pushes to `canary` and `nightly` to trusted maintainers via GitHub branch rulesets, and scope any tag-protection ruleset to `v*` (not `*`) so track retention pruning can delete expired `canary-*` and `nightly-*` tags.
+
+### Artifact Inventory
+
+Full 8-artifact matrix (Stable & Nightly; Canary omits `darwin-amd64`, `linux-arm64`, and `windows-arm64` host brokers):
+
+- `noli-container-broker-darwin-arm64.tar.gz` *(Stable, Nightly, Canary)*
+- `noli-container-broker-darwin-amd64.tar.gz` *(Stable, Nightly)*
+- `noli-container-broker-linux-arm64.tar.gz` *(Stable, Nightly)*
+- `noli-container-broker-linux-amd64.tar.gz` *(Stable, Nightly, Canary)*
+- `noli-container-broker-windows-arm64.tar.gz` *(Stable, Nightly)*
+- `noli-container-broker-windows-amd64.tar.gz` *(Stable, Nightly, Canary)*
+- `noli-bridge-linux-arm64.tar.gz` *(Stable, Nightly, Canary)*
+- `noli-bridge-linux-amd64.tar.gz` *(Stable, Nightly, Canary)*
+- `manifest.json` — Deterministic release manifest (`schema_version`, `channel`, `prerelease`, `version`, `tag`, `source_commit`, `contracts`, and per-artifact archive/executable/license/notice SHA-256 digests and sizes) for lockfile pinning in `Noli-HQ/noli`.
+- `SHA256SUMS.txt` — SHA-256 checksums for all published archives in the release and `manifest.json`.
 
 Each `.tar.gz` archive is packed deterministically (PAX format, sorted paths, zeroed timestamps/ownership) and contains the executable, `LICENSE`, `notices/GO-LICENSE`, `notices/MODULES.txt`, and license notices for every linked Go module.
 
