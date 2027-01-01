@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [staging, main]
+  push:
+    branches: [staging, main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            go: '1.27.4'
+          - runner: macos-15
+            go: '1.27.4'
+          - runner: windows-2022
+            go: '1.27.4'
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - if: runner.os != 'Windows'
+        run: |
+          go vet ./...
+          go test -v -count=1 -race ./...
+      - if: runner.os == 'Windows'
+        env:
+          CGO_ENABLED: '0'
+        shell: pwsh
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -v -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  cross-build-and-audit:
+    name: Cross-Compile & Dependency Audit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+      - name: Verify minimal dependencies
+        run: |
+          python3 scripts/release/build.py deps-check
+          # Verify cmd/noli-bridge pulls only yamux (and golang.org/x/sys/unix on Linux for PR_SET_DUMPABLE) outside stdlib.
+          for target in linux/arm64 linux/amd64; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            unexpected="$(CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./cmd/noli-bridge \
+              | grep -v '^$' \
+              | grep -v '^github\.com/Noli-HQ/container-broker/' \
+              | grep -v '^github\.com/hashicorp/yamux$' \
+              | grep -v '^golang\.org/x/sys/unix$' || true)"
+            if [ -n "$unexpected" ]; then
+              echo "Unexpected noli-bridge ($target) dependencies:" >&2
+              echo "$unexpected" >&2
+              exit 1
+            fi
+          done
+      - name: Cross-compile all 8 targets (CGO_ENABLED=0)
+        run: |
+          mkdir -p build/ci
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/arm64 windows/amd64; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            ext=""
+            [ "$goos" = "windows" ] && ext=".exe"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w -X main.version=ci" \
+              -o "build/ci/noli-container-broker-${goos}-${goarch}${ext}" ./cmd/noli-container-broker
+          done
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+              go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w -X main.version=ci" \
+              -o "build/ci/noli-bridge-linux-${arch}" ./cmd/noli-bridge
+          done
+          test "$(./build/ci/noli-container-broker-linux-amd64 --version)" = "ci"
+          test "$(./build/ci/noli-bridge-linux-amd64 --version)" = "ci"
+      - name: Test release script & dry-run packaging
+        run: |
+          python3 -m unittest discover -v -s scripts/release -p '*_test.py'
+          python3 scripts/release/build.py build --dry-run --out dist
+          python3 scripts/release/build.py verify --dir dist
