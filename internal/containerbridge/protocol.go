@@ -99,9 +99,15 @@ const (
 	ExecFrameExit   byte = 5
 	ExecFrameEOF    byte = 6
 	ExecFrameResize byte = 7
-	// ExecFrameStdinAck (uint32 BE bytes) is bridge -> broker only, and only under
-	// `run --flow-control`. The broker consumes it and never forwards it to a client.
-	ExecFrameStdinAck byte = 8
+	// Flow-control credit (uint32 BE bytes), exchanged only between the broker and
+	// `run --flow-control`, never with a client. StdinAck is bridge -> broker for input the command
+	// consumed; OutputAck is broker -> bridge for stdout/stderr the client accepted.
+	ExecFrameStdinAck  byte = 8
+	ExecFrameOutputAck byte = 9
+
+	// ExecOutputWindowBytes is how much unacknowledged output the bridge may have in flight. The
+	// broker can always buffer that much, so a client that stops reading never delays StdinAck.
+	ExecOutputWindowBytes = 1024 * 1024
 
 	MaxExecFrameBytes = 8 * 1024 * 1024
 )

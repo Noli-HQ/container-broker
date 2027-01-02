@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -236,10 +237,11 @@ func TestC2CBindValidation(t *testing.T) {
 		"old source bridge":    {mutate(func(r *ControlRequest) { r.SourceThreadID = "old" }), "bridge_unsupported"},
 		"old target bridge":    {mutate(func(r *ControlRequest) { r.TargetThreadID = "old" }), "bridge_unsupported"},
 		"mesh short grant":     {mesh(func(r *ControlRequest) { r.GrantID = "abc" }), "invalid_request"},
+		"mesh pipe on unix":    {mesh(func(r *ControlRequest) { r.MeshC2CEndpoint = `\\.\pipe\x` }), map[bool]string{true: "", false: "invalid_request"}[runtime.GOOS == "windows"]},
 		"mesh relative path":   {mesh(func(r *ControlRequest) { r.MeshC2CEndpoint = "control.sock.c2c" }), "invalid_request"},
 		"mesh with target":     {mesh(func(r *ControlRequest) { r.TargetPort = 3000 }), "invalid_request"},
 	} {
-		if resp := control(t, b, tc.req); resp.OK || resp.ErrorCode != tc.code {
+		if resp := control(t, b, tc.req); resp.OK != (tc.code == "") || resp.ErrorCode != tc.code {
 			t.Errorf("%s: got %+v, want %s", name, resp, tc.code)
 		}
 	}
@@ -359,6 +361,133 @@ func TestCapabilitiesReflectTheAttachedBridge(t *testing.T) {
 	current := []string{containerbridge.CapC2C, containerbridge.CapDialLocalFramed, containerbridge.CapExecFlowControl}
 	if caps := brokerCapabilitiesMap(current); !caps["c2c"] || !caps["restricted_mesh"] {
 		t.Fatalf("current bridge: %v", caps)
+	}
+}
+
+func TestControlDialLocalChecksTheGeneration(t *testing.T) {
+	b := newTestBroker()
+	attachBridge(t, b, "t", 0)
+	port := serveTCP(t, func(conn net.Conn) { _ = conn.Close() })
+	for _, tc := range []struct {
+		generation *int64
+		code       string
+	}{{nil, ""}, {new(int64(0)), ""}, {new(int64(1)), "generation_mismatch"}, {new(int64(-1)), "generation_mismatch"}} {
+		resp := control(t, b, ControlRequest{Op: "dial_local", ThreadID: "t", Port: port, Generation: tc.generation})
+		if resp.OK != (tc.code == "") || resp.ErrorCode != tc.code {
+			t.Errorf("%v: %+v", tc.generation, resp)
+		}
+	}
+}
+
+func TestC2CWatchReportsListenersLostWithTheBulkLane(t *testing.T) {
+	b := newTestBroker()
+	source := attachBridge(t, b, "src", 1)
+	attachBridge(t, b, "dst", 1)
+	source.bulkEpoch.Store(b.bulkEpoch.Add(1))
+	client, server := net.Pipe()
+	defer client.Close()
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		b.handleControlConn(context.Background(), server)
+	}()
+	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
+	_ = containerbridge.WriteJSONLine(client, ControlRequest{Op: "c2c_watch", ThreadID: "src", Generation: new(int64(1))})
+	reader := bufio.NewReader(client)
+	next := func() C2CWatchFrame {
+		t.Helper()
+		var f C2CWatchFrame
+		if err := containerbridge.ReadJSONLine(reader, 64*1024, &f); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	if f := next(); !f.OK || f.Type != "snapshot" || f.BulkEpoch != 1 || f.Bindings == nil || len(f.Bindings) != 0 {
+		t.Fatalf("snapshot: %+v", f)
+	}
+	bound := control(t, b, bindLocal("g", "src", 1, "dst", 1, 3000))
+	want := []C2CBindingInfo{{GrantID: "g", ListenPort: bound.ListenPort}}
+	if f := next(); f.Type != "update" || !reflect.DeepEqual(f.Bindings, want) {
+		t.Fatalf("after bind: %+v", f)
+	}
+	if list := control(t, b, ControlRequest{Op: "c2c_list", ThreadID: "src", Generation: new(int64(1))}); !list.OK || list.BulkEpoch != 1 || !reflect.DeepEqual(list.C2CBindings, want) {
+		t.Fatalf("c2c_list: %+v", list)
+	}
+	for _, state := range control(t, b, ControlRequest{Op: "status"}).Containers {
+		if state.ThreadID == "src" && (state.BulkEpoch != 1 || !reflect.DeepEqual(state.C2CBindings, want)) {
+			t.Fatalf("status: %+v", state)
+		}
+	}
+
+	_ = source.getBulkSession().Close()
+	if f := next(); f.Type != "update" || len(f.Bindings) != 0 {
+		t.Fatalf("after the lane dropped: %+v", f)
+	}
+	expectRefused(t, bound.ListenPort)
+
+	b.detach("src")
+	within(t, "the watch to end with its container", watchDone)
+	for _, op := range []string{"c2c_list", "c2c_watch"} {
+		if resp := control(t, b, ControlRequest{Op: op, ThreadID: "dst"}); resp.ErrorCode != "invalid_request" {
+			t.Errorf("%s without a generation: %+v", op, resp)
+		}
+		if resp := control(t, b, ControlRequest{Op: op, ThreadID: "dst", Generation: new(int64(9))}); resp.ErrorCode != "generation_mismatch" {
+			t.Errorf("%s for another generation: %+v", op, resp)
+		}
+	}
+}
+
+func TestC2CUnbindReportsAStalledDrain(t *testing.T) {
+	b := newTestBroker()
+	source := attachBridge(t, b, "src", 1)
+	attachBridge(t, b, "dst", 1)
+	if bound := control(t, b, bindLocal("g", "src", 1, "dst", 1, 3000)); !bound.OK {
+		t.Fatalf("bind: %+v", bound)
+	}
+	left, right := net.Pipe()
+	stuck := newStuckSession(t, left, right)
+	source.bulkMu.Lock()
+	real := source.bulkSession
+	source.bulkSession = stuck
+	source.bulkMu.Unlock()
+	t.Cleanup(func() { _ = real.Close() })
+	started := time.Now()
+	if resp := control(t, b, ControlRequest{Op: "c2c_unbind", GrantID: "g"}); resp.OK || resp.ErrorCode != "drain_timeout" {
+		t.Fatalf("stalled unbind: %+v", resp)
+	}
+	if waited := time.Since(started); waited > 2*c2cDrainTimeout {
+		t.Fatalf("unbind waited %v", waited)
+	}
+	// The grant is powerless regardless, so retrying succeeds.
+	if len(b.c2c.bindingsOf(source)) != 0 {
+		t.Fatal("a stalled lane kept the grant alive")
+	}
+	if resp := control(t, b, ControlRequest{Op: "c2c_unbind", GrantID: "g"}); !resp.OK {
+		t.Fatalf("retry: %+v", resp)
+	}
+}
+
+func TestC2CReserveRefusesAContainerThatJustDetached(t *testing.T) {
+	for _, ended := range []string{"source", "target"} {
+		b := newTestBroker()
+		containers := map[string]*attachedContainer{}
+		for _, role := range []string{"source", "target"} {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			containers[role] = &attachedContainer{ctx: ctx, cancel: cancel}
+		}
+		binding, _, _, err := b.c2c.reserve(c2cSpec{grantID: "live"}, containers["source"], containers["target"], func(*c2cBinding) {})
+		if err != nil || !binding.live() {
+			t.Fatalf("live containers: %v", err)
+		}
+		// After the lookup succeeded, and before any revocation hook has run.
+		containers[ended].cancel()
+		if binding.live() {
+			t.Errorf("binding outlived its %s", ended)
+		}
+		if _, _, code, err := b.c2c.reserve(c2cSpec{grantID: "late"}, containers["source"], containers["target"], func(*c2cBinding) {}); err == nil || code != "not_attached" {
+			t.Errorf("reserve after the %s detached: %q %v", ended, code, err)
+		}
 	}
 }
 

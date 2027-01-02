@@ -127,7 +127,9 @@ func (b *Broker) openDialLocalStream(
 		}
 	}
 
-	st, err := bulkSess.OpenStream()
+	openCtx, cancelOpen := context.WithTimeout(ctx, dialLocalBrokerTimeout)
+	st, err := openStreamContext(openCtx, bulkSess)
+	cancelOpen()
 	if err != nil {
 		release()
 		return nil, nil, containerbridge.DialLocalResult{}, nil, "bulk_lane_unavailable", fmt.Errorf("open dial_local stream: %w", err)
@@ -196,6 +198,11 @@ func (b *Broker) handleDialLocal(ctx context.Context, conn net.Conn, br *bufio.R
 	b.mu.RUnlock()
 	if ac == nil {
 		_ = containerbridge.WriteJSONLine(conn, ControlResponse{OK: false, ErrorCode: "not_attached", Error: "container not attached"})
+		return
+	}
+
+	if req.Generation != nil && (!validGeneration(req.Generation) || *req.Generation != ac.generation) {
+		_ = containerbridge.WriteJSONLine(conn, ControlResponse{OK: false, ErrorCode: "generation_mismatch", Error: "container generation changed"})
 		return
 	}
 

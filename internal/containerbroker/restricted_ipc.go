@@ -5,7 +5,11 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net"
+	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,7 +33,10 @@ const (
 	restrictedReadTimeout  = 5 * time.Second
 	restrictedStartTimeout = 6 * time.Second
 	maxRestrictedPending   = 32
-	maxRestrictedConns     = 256
+
+	restrictedRetryBase         = 250 * time.Millisecond
+	maxRestrictedListenAttempts = 9
+	maxRestrictedConns          = 256
 
 	maxRestrictedExecs = 32 // per container, exec and sftp together
 	// Linux refuses a longer single argument, and the command is passed as one.
@@ -118,6 +125,54 @@ func (b *Broker) newRestrictedServer() *restrictedServer {
 	}
 }
 
+func (b *Broker) listenRestricted() (net.Listener, error) {
+	for _, other := range []string{b.ControlSocket, b.IngressSocket} {
+		if other != "" && canonicalEndpoint(other) == canonicalEndpoint(b.RestrictedSocket) {
+			return nil, errors.New("restricted socket must differ from the control and ingress sockets")
+		}
+	}
+	return listenRestrictedSocket(b.RestrictedSocket)
+}
+
+// serveRestrictedEndpoint keeps the Mesh-facing endpoint up until ctx ends, starting from the result
+// of a first listen. A failure is retried with backoff for about a minute, long enough for a
+// predecessor that is still stopping, and then left alone: the broker keeps serving Node and
+// restricted_mesh stays false.
+func (b *Broker) serveRestrictedEndpoint(ctx context.Context, ln net.Listener, err error) {
+	server := b.newRestrictedServer()
+	base := b.restrictedRetryBase
+	if base <= 0 {
+		base = restrictedRetryBase
+	}
+	delay := base
+	for attempt := 1; ; attempt++ {
+		if err == nil {
+			started := time.Now()
+			b.restrictedUp.Store(true)
+			err = acceptUntilDone(ctx, ln, server.serveConn)
+			b.restrictedUp.Store(false)
+			_ = ln.Close()
+			if time.Since(started) > time.Minute {
+				attempt, delay = 1, base
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		fmt.Fprintf(os.Stderr, "noli-container-broker: restricted endpoint unavailable: %v\n", err)
+		if attempt == maxRestrictedListenAttempts {
+			return
+		}
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return
+		}
+		delay *= 2
+		ln, err = b.listenRestricted()
+	}
+}
+
 func replyRestricted(conn net.Conn, reply restrictedReply) error {
 	_ = conn.SetWriteDeadline(time.Now().Add(restrictedReadTimeout))
 	err := containerbridge.WriteJSONLine(conn, reply)
@@ -133,6 +188,9 @@ func refuseRestricted(conn net.Conn, code, message string) {
 func (s *restrictedServer) serveConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+	if verifyPeer(conn) != nil {
+		return
+	}
 
 	select {
 	case s.conns <- struct{}{}:
@@ -249,7 +307,8 @@ func (r restrictedExecRequest) execSpec() (execSpec, string, error) {
 	case strings.ContainsRune(r.Command, 0):
 		return spec, "invalid_request", errors.New("invalid command")
 	case !r.Shell:
-		spec.cmd = append(spec.cmd, "-c", r.Command)
+		// "--" keeps a command that starts with a dash from being read as a shell option.
+		spec.cmd = append(spec.cmd, "-c", "--", r.Command)
 	}
 	if r.TTY {
 		spec.cols, spec.rows = r.Cols, r.Rows
@@ -268,6 +327,63 @@ func (r restrictedExecRequest) execSpec() (execSpec, string, error) {
 	}
 	spec.env = env
 	return spec, "", nil
+}
+
+const maxRestrictedGitConfigs = 256
+
+// validateRestrictedGitEnv accepts only the settings that route Git through the container's gateway,
+// which Node computes per thread. It requires exactly what Git does: GIT_CONFIG_COUNT with one KEY
+// and one VALUE for every index below it.
+func validateRestrictedGitEnv(env []string) error {
+	if len(env) > 2*maxRestrictedGitConfigs+2 {
+		return errors.New("restricted_env has too many entries")
+	}
+	values := make(map[string]string, len(env))
+	for _, entry := range env {
+		name, value, found := strings.Cut(entry, "=")
+		if _, duplicate := values[name]; !found || duplicate {
+			return errors.New("restricted_env entries must be unique NAME=value pairs")
+		}
+		if len(value) > maxRestrictedEnvValueBytes || !utf8.ValidString(value) || hasControlByte(value) {
+			return errors.New("restricted_env value is invalid")
+		}
+		values[name] = value
+	}
+	pairs := len(values)
+	if terminal, ok := values["GIT_TERMINAL_PROMPT"]; ok {
+		if terminal != "0" && terminal != "1" {
+			return errors.New("GIT_TERMINAL_PROMPT must be 0 or 1")
+		}
+		pairs--
+	}
+	count := 0
+	if raw, ok := values["GIT_CONFIG_COUNT"]; ok {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 || parsed > maxRestrictedGitConfigs || strconv.Itoa(parsed) != raw {
+			return errors.New("GIT_CONFIG_COUNT is invalid")
+		}
+		count = parsed
+		pairs--
+	}
+	for i := range count {
+		index := strconv.Itoa(i)
+		_, hasValue := values["GIT_CONFIG_VALUE_"+index]
+		if values["GIT_CONFIG_KEY_"+index] == "" || !hasValue {
+			return errors.New("restricted_env must define every Git setting it counts")
+		}
+	}
+	// Everything accounted for above is allowed, so anything left over is not.
+	if pairs != 2*count {
+		return errors.New("restricted_env may contain only GIT_CONFIG_* and GIT_TERMINAL_PROMPT")
+	}
+	return nil
+}
+
+func (ac *attachedContainer) setRestrictedEnv(env []string) {
+	if env != nil {
+		cloned := slices.Clone(env)
+		ac.restrictedEnv.Store(&cloned)
+	}
 }
 
 // restrictedEnv accepts only locale and terminal variables. Anything else refuses the request: a
@@ -349,6 +465,9 @@ func (b *Broker) restrictedExec(conn net.Conn, reader *bufio.Reader, target rest
 	spec.user = ac.harnessUser
 	spec.workingDir = restrictedWorkingDir
 	spec.flowControl = true
+	if gitEnv := ac.restrictedEnv.Load(); gitEnv != nil {
+		spec.env = append(slices.Clone(*gitEnv), spec.env...)
+	}
 
 	startCtx, cancel := context.WithTimeout(ac.context(), restrictedStartTimeout)
 	execID, rawExec, execBR, err := b.startExec(startCtx, ac, spec)

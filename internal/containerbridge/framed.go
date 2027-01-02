@@ -65,8 +65,14 @@ func (p *framedPair) abort() {
 			p.timer.Stop()
 		}
 		p.mu.Unlock()
-		AbortConn(p.a)
-		AbortConn(p.b)
+		// Interrupt both ends first and close them in parallel: a yamux Close can wait ten seconds on
+		// a stalled lane, and must not keep the other end open meanwhile.
+		_ = p.a.SetDeadline(time.Unix(1, 0))
+		_ = p.b.SetDeadline(time.Unix(1, 0))
+		var wg sync.WaitGroup
+		wg.Go(func() { AbortConn(p.a) })
+		wg.Go(func() { AbortConn(p.b) })
+		wg.Wait()
 	})
 }
 

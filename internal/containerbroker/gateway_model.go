@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,6 +27,8 @@ const (
 	maxModelFirstByteTimeout = 15 * time.Minute
 	maxModelTrailingBytes    = 64 * 1024
 )
+
+var errModelRevoked = errors.New("model access was revoked")
 
 var errModelFirstByteTimeout = errors.New("model server did not respond in time")
 
@@ -165,6 +168,70 @@ func (d *ModelServerDialer) DialContext(ctx context.Context, _, _ string) (net.C
 	return d.dialer.DialContext(ctx, "tcp", d.target.String())
 }
 
+// modelRequest is one request in progress, tracked from before its authorization.
+type modelRequest struct {
+	serverID string
+	client   net.Conn
+	cancel   context.CancelCauseFunc
+}
+
+type modelRequests struct {
+	mu     sync.Mutex
+	active map[*modelRequest]struct{}
+}
+
+func (r *modelRequests) track(req *modelRequest) (untrack func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active == nil {
+		r.active = make(map[*modelRequest]struct{})
+	}
+	r.active[req] = struct{}{}
+	return func() {
+		r.mu.Lock()
+		delete(r.active, req)
+		r.mu.Unlock()
+	}
+}
+
+// RevokeModel ends every request in progress for serverID, or for every server when it is empty.
+// Node withdraws authorization first, so a request that starts afterwards is refused.
+func (gp *GatewayProxy) RevokeModel(serverID string) {
+	gp.models.mu.Lock()
+	var matched []*modelRequest
+	for req := range gp.models.active {
+		if serverID == "" || req.serverID == serverID {
+			matched = append(matched, req)
+		}
+	}
+	gp.models.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, req := range matched {
+		req.cancel(errModelRevoked)
+		wg.Go(func() { containerbridge.AbortConn(req.client) })
+	}
+	wg.Wait()
+}
+
+// handleModelRevoke is idempotent: a thread with nothing attached or in progress has nothing left
+// to revoke.
+func (b *Broker) handleModelRevoke(req ControlRequest) ControlResponse {
+	if req.ThreadID == "" || req.Generation != nil && !validGeneration(req.Generation) {
+		return ControlResponse{ErrorCode: "invalid_request", Error: "thread_id is required and generation must be valid"}
+	}
+	b.mu.RLock()
+	ac := b.containers[req.ThreadID]
+	b.mu.RUnlock()
+	if ac == nil || ac.gateway == nil {
+		return ControlResponse{OK: true}
+	}
+	if req.Generation != nil && *req.Generation != ac.generation {
+		return ControlResponse{ErrorCode: "generation_mismatch", Error: "container generation changed"}
+	}
+	ac.gateway.RevokeModel(req.ServerID)
+	return ControlResponse{OK: true}
+}
+
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // modelUpstream validates Node's decision and returns the exact URL and the client allowed to reach
@@ -258,7 +325,11 @@ func (gp *GatewayProxy) handleModelRequest(ctx context.Context, client net.Conn,
 		_ = writeHTTPResponse(client, http.StatusForbidden, "model authorization unavailable")
 		return
 	}
-	auth, err := gp.AuthorizeModel(ctx, ModelAuthRequest{
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer gp.models.track(&modelRequest{serverID: serverID, client: client, cancel: cancel})()
+
+	auth, err := gp.AuthorizeModel(reqCtx, ModelAuthRequest{
 		Version:     containerbridge.IngressProtocolVersion,
 		ThreadID:    gp.ThreadID,
 		Generation:  gp.Generation,
@@ -267,6 +338,9 @@ func (gp *GatewayProxy) handleModelRequest(ctx context.Context, client net.Conn,
 		Method:      inReq.Method,
 		RawTarget:   inReq.RequestURI,
 	})
+	if reqCtx.Err() != nil {
+		return
+	}
 	if err != nil {
 		_ = writeHTTPResponse(client, http.StatusBadGateway, "model authorization failed")
 		return
@@ -292,9 +366,6 @@ func (gp *GatewayProxy) handleModelRequest(ctx context.Context, client net.Conn,
 			return
 		}
 	}
-
-	reqCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 
 	var body io.Reader = http.NoBody
 	var db *detachableBody
@@ -351,7 +422,7 @@ func setModelHeaders(dst, src http.Header, auth ModelAuthResponse) {
 	for name := range dst {
 		lower := strings.ToLower(name)
 		switch lower {
-		case "authorization", "x-api-key", "api-key", "cookie", "expect", "forwarded", "via":
+		case "authorization", "x-api-key", "x-goog-api-key", "api-key", "cookie", "expect", "forwarded", "via":
 			delete(dst, name)
 			continue
 		}

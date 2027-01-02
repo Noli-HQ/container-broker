@@ -112,7 +112,7 @@ func TestBlockedWatchControlOpSnapshotFollowDisconnectAndGenerationMismatch(t *t
 	// 1. Generation mismatch rejected.
 	g1, g2 := net.Pipe()
 	go broker.handleControlConn(ctx, g2)
-	_ = containerbridge.WriteJSONLine(g1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw", Generation: 99, Follow: false})
+	_ = containerbridge.WriteJSONLine(g1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw", Generation: new(int64(99)), Follow: false})
 	var genErr ControlResponse
 	if err := containerbridge.ReadJSONLine(bufio.NewReader(g1), 16*1024, &genErr); err != nil {
 		t.Fatal(err)
@@ -129,7 +129,7 @@ func TestBlockedWatchControlOpSnapshotFollowDisconnectAndGenerationMismatch(t *t
 		defer close(snapDone)
 		broker.handleControlConn(ctx, s2)
 	}()
-	_ = containerbridge.WriteJSONLine(s1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw", Generation: 3, Follow: false})
+	_ = containerbridge.WriteJSONLine(s1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw", Generation: new(int64(3)), Follow: false})
 	s1BR := bufio.NewReader(s1)
 	var snap BlockedWatchFrame
 	if err := containerbridge.ReadJSONLine(s1BR, 64*1024, &snap); err != nil {
@@ -152,7 +152,7 @@ func TestBlockedWatchControlOpSnapshotFollowDisconnectAndGenerationMismatch(t *t
 		defer close(followDone)
 		broker.handleControlConn(ctx, f2)
 	}()
-	_ = containerbridge.WriteJSONLine(f1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw", Generation: 3, Follow: true})
+	_ = containerbridge.WriteJSONLine(f1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw", Generation: new(int64(3)), Follow: true})
 	f1BR := bufio.NewReader(f1)
 	var initSnap BlockedWatchFrame
 	if err := containerbridge.ReadJSONLine(f1BR, 64*1024, &initSnap); err != nil || !initSnap.OK || initSnap.Type != "snapshot" {
@@ -191,7 +191,7 @@ func TestBlockedWatchControlOpSnapshotFollowDisconnectAndGenerationMismatch(t *t
 		defer close(reconnDone)
 		broker.handleControlConn(ctx, r2)
 	}()
-	_ = containerbridge.WriteJSONLine(r1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw", Generation: 3, Follow: true})
+	_ = containerbridge.WriteJSONLine(r1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw", Generation: new(int64(3)), Follow: true})
 	var reconnSnap BlockedWatchFrame
 	if err := containerbridge.ReadJSONLine(bufio.NewReader(r1), 64*1024, &reconnSnap); err != nil {
 		t.Fatal(err)
@@ -282,7 +282,7 @@ func TestBlockedWatchSlowClientTerminatesOnCancelAndDetach(t *testing.T) {
 		defer close(done)
 		broker.handleControlConn(ctx, c2)
 	}()
-	_ = containerbridge.WriteJSONLine(c1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw-slow", Generation: 1, Follow: true})
+	_ = containerbridge.WriteJSONLine(c1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw-slow", Generation: new(int64(1)), Follow: true})
 	// Intentionally DO NOT read the snapshot from c1 (stalled client!), then cancel ctx.
 	time.Sleep(20 * time.Millisecond)
 	cancel()

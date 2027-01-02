@@ -244,7 +244,7 @@ func TestModelGatewayForwardsHeadersBodyAndStream(t *testing.T) {
 
 	conn := gatewayConn(t, context.Background(), modelGateway(decision))
 	_, _ = fmt.Fprintf(conn, "POST /model-server/x/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:18082\r\n"+
-		"Authorization: Bearer container\r\nX-API-Key: container\r\nCookie: c=1\r\nx-strip-me: 1\r\nProxy-Authorization: p\r\n"+
+		"Authorization: Bearer container\r\nX-API-Key: container\r\nX-Goog-Api-Key: container\r\nCookie: c=1\r\nx-strip-me: 1\r\nProxy-Authorization: p\r\n"+
 		"X-Forwarded-For: 1.2.3.4\r\nConnection: X-Hop\r\nX-Hop: 1\r\nTE: trailers\r\nX-Keep: yes\r\nContent-Type: application/json\r\n"+
 		"Content-Length: %d\r\n\r\n%s", len(body), body)
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -267,7 +267,7 @@ func TestModelGatewayForwardsHeadersBodyAndStream(t *testing.T) {
 	if got.Get("Authorization") != "Bearer host-key" || got.Get("X-Keep") != "yes" {
 		t.Fatalf("headers: %v", got)
 	}
-	for _, name := range []string{"X-Api-Key", "Cookie", "X-Strip-Me", "Proxy-Authorization", "X-Forwarded-For", "X-Hop", "Te"} {
+	for _, name := range []string{"X-Api-Key", "X-Goog-Api-Key", "Cookie", "X-Strip-Me", "Proxy-Authorization", "X-Forwarded-For", "X-Hop", "Te"} {
 		if got.Get(name) != "" {
 			t.Errorf("%s reached the upstream", name)
 		}
@@ -382,5 +382,98 @@ func TestModelGatewayFirstByteTimeout(t *testing.T) {
 		if got := modelFirstByteTimeout(ms); got != want {
 			t.Errorf("%d ms: %v", ms, got)
 		}
+	}
+}
+
+func TestModelRevokeEndsRequestsInEveryPhase(t *testing.T) {
+	for _, phase := range []string{"authorizing", "before the first byte", "streaming"} {
+		t.Run(phase, func(t *testing.T) {
+			reached, ended := make(chan struct{}), make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				if phase == "streaming" {
+					_, _ = io.WriteString(w, "data: one\n\n")
+					w.(http.Flusher).Flush()
+				}
+				close(reached)
+				<-r.Context().Done()
+				close(ended)
+			}))
+			defer server.Close()
+			b := newTestBroker()
+			decision := allowLoopback(server, "/v1/chat/completions")
+			b.AuthorizeModel = func(ctx context.Context, _ ModelAuthRequest) (ModelAuthResponse, error) {
+				if phase == "authorizing" {
+					close(reached)
+					<-ctx.Done()
+					close(ended)
+				}
+				// Even an answer that still says yes must not be acted on.
+				return decision, nil
+			}
+			_, port := attachBridgePorts(t, b, "t", 3)
+			conn := dialPort(t, port)
+			_, _ = io.WriteString(conn, "POST /model-server/acct/v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}")
+			within(t, phase, reached)
+			reader := bufio.NewReader(conn)
+			if phase == "streaming" {
+				if resp, err := http.ReadResponse(reader, nil); err != nil || resp.StatusCode != 200 {
+					t.Fatalf("response: %v %v", resp, err)
+				}
+			}
+
+			revoke := func(generation *int64, server string) ControlResponse {
+				return control(t, b, ControlRequest{Op: "model_revoke", ThreadID: "t", Generation: generation, ServerID: server})
+			}
+			if resp := revoke(nil, "other"); !resp.OK {
+				t.Fatalf("other server: %+v", resp)
+			}
+			if resp := revoke(new(int64(2)), ""); resp.ErrorCode != "generation_mismatch" {
+				t.Fatalf("other generation: %+v", resp)
+			}
+			select {
+			case <-ended:
+				t.Fatal("an unrelated revocation ended the request")
+			case <-time.After(50 * time.Millisecond):
+			}
+			server2 := map[string]string{"authorizing": "acct"}[phase] // otherwise every server
+			if resp := revoke(new(int64(3)), server2); !resp.OK {
+				t.Fatalf("model_revoke: %+v", resp)
+			}
+			within(t, "upstream end", ended)
+			rest, _ := io.ReadAll(reader)
+			if strings.Contains(string(rest), "0\r\n\r\n") || phase != "streaming" && len(rest) != 0 {
+				t.Fatalf("a revoked request looked complete: %q", rest)
+			}
+			if resp := revoke(nil, ""); !resp.OK {
+				t.Fatalf("repeated: %+v", resp)
+			}
+		})
+	}
+	b := newTestBroker()
+	if resp := control(t, b, ControlRequest{Op: "model_revoke", ThreadID: "gone"}); !resp.OK {
+		t.Fatalf("detached thread: %+v", resp)
+	}
+	if resp := control(t, b, ControlRequest{Op: "model_revoke"}); resp.ErrorCode != "invalid_request" {
+		t.Fatalf("no thread: %+v", resp)
+	}
+	if !b.capabilities(nil)["model_revoke"] {
+		t.Fatal("model_revoke is not advertised")
+	}
+}
+
+// A revocation must also free a request whose real ingress call never gets an answer.
+func TestModelAuthorizationEndsWithItsContext(t *testing.T) {
+	ingress := filepath.Join(shortSocketTempDir(t, "noli-ing-*"), "ingress.sock")
+	ln, err := listenOwnerOnlySocket(ingress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	started := time.Now()
+	if _, err := AuthorizeModelViaIngress(ingress)(ctx, ModelAuthRequest{ThreadID: "t", ServerID: "s"}); err == nil || time.Since(started) > 5*time.Second {
+		t.Fatalf("err=%v after %v", err, time.Since(started))
 	}
 }

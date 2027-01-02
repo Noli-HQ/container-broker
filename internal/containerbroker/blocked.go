@@ -261,150 +261,31 @@ func (b *Broker) handleBlockedWatch(ctx context.Context, conn net.Conn, req Cont
 		})
 		return
 	}
-	if req.Generation != ac.generation {
+	if req.generation() != ac.generation {
 		_ = writeControlJSONBounded(ctx, nil, conn, ControlResponse{
 			OK:        false,
 			ErrorCode: "generation_mismatch",
-			Error:     fmt.Sprintf("generation mismatch: requested %d, active %d", req.Generation, ac.generation),
+			Error:     fmt.Sprintf("generation mismatch: requested %d, active %d", req.generation(), ac.generation),
 		})
 		return
 	}
 
 	tracker := ac.blocked
-	if tracker == nil {
-		_ = writeControlJSONBounded(ctx, nil, conn, BlockedWatchFrame{
-			OK:         true,
-			Type:       "snapshot",
-			Generation: ac.generation,
-			Entries:    []BlockedHostEntry{},
-			Overflow:   0,
-		})
-		return
-	}
-
-	if !req.Follow {
+	frame := func(kind string) any {
 		entries, overflow := tracker.Snapshot()
-		_ = writeControlJSONBounded(ctx, nil, conn, BlockedWatchFrame{
-			OK:         true,
-			Type:       "snapshot",
+		return BlockedWatchFrame{
+			OK:         kind == "snapshot",
+			Type:       kind,
 			Generation: ac.generation,
 			Entries:    entries,
 			Overflow:   overflow,
-		})
-		return
-	}
-
-	// Subscribe BEFORE taking the initial snapshot so updates during snapshot are never missed.
-	dirtyCh, unsub := tracker.Subscribe()
-	defer unsub()
-
-	var canceled atomic.Bool
-	interruptWrite := func() {
-		canceled.Store(true)
-		_ = conn.SetWriteDeadline(time.Now())
-	}
-
-	clientClosed := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		var one [1]byte
-		_, _ = conn.Read(one[:])
-		canceled.Store(true)
-		close(clientClosed)
-	}()
-	defer func() {
-		_ = conn.SetReadDeadline(time.Now())
-		<-watchDone
-	}()
-
-	var acDone <-chan struct{}
-	if ac.ctx != nil {
-		acDone = ac.ctx.Done()
-	}
-
-	// Interrupt any blocked write to a stalled client immediately upon ctx cancel, detach, or disconnect.
-	loopDone := make(chan struct{})
-	cancelWatchDone := make(chan struct{})
-	go func() {
-		defer close(cancelWatchDone)
-		select {
-		case <-ctx.Done():
-			interruptWrite()
-		case <-acDone:
-			interruptWrite()
-		case <-tracker.Done():
-			interruptWrite()
-		case <-clientClosed:
-			interruptWrite()
-		case <-loopDone:
-		}
-	}()
-	defer func() {
-		close(loopDone)
-		<-cancelWatchDone
-	}()
-
-	entries, overflow := tracker.Snapshot()
-	if err := writeControlJSONBounded(ctx, &canceled, conn, BlockedWatchFrame{
-		OK:         true,
-		Type:       "snapshot",
-		Generation: ac.generation,
-		Entries:    entries,
-		Overflow:   overflow,
-	}); err != nil {
-		return
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-acDone:
-			return
-		case <-tracker.Done():
-			return
-		case <-clientClosed:
-			return
-		case <-dirtyCh:
-			// Coalesce rapid bursts over a short window before emitting an update frame.
-			timer := time.NewTimer(blockedCoalesceWindow)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-acDone:
-				timer.Stop()
-				return
-			case <-tracker.Done():
-				timer.Stop()
-				return
-			case <-clientClosed:
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-			// Drain any redundant dirty signal fired during the coalesce window.
-			select {
-			case <-dirtyCh:
-			default:
-			}
-			// Verify attachment is still active with the same generation.
-			b.mu.RLock()
-			cur := b.containers[req.ThreadID]
-			b.mu.RUnlock()
-			if cur != ac || cur.generation != req.Generation {
-				return
-			}
-			updEntries, updOverflow := tracker.Snapshot()
-			if err := writeControlJSONBounded(ctx, &canceled, conn, BlockedWatchFrame{
-				Type:       "update",
-				Generation: ac.generation,
-				Entries:    updEntries,
-				Overflow:   updOverflow,
-			}); err != nil {
-				return
-			}
 		}
 	}
+	if tracker == nil || !req.Follow {
+		_ = writeControlJSONBounded(ctx, nil, conn, frame("snapshot"))
+		return
+	}
+	dirty, unsubscribe := tracker.Subscribe()
+	defer unsubscribe()
+	b.followAttachment(ctx, conn, ac, dirty, tracker.Done(), frame)
 }

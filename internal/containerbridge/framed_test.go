@@ -92,3 +92,40 @@ func TestRelayFramedAborts(t *testing.T) {
 		expectRelayEnd(t, done)
 	})
 }
+
+// stalledConn stands for a yamux stream whose lane is stuck: Close waits for the peer.
+type stalledConn struct {
+	net.Conn
+	release chan struct{}
+}
+
+func (c *stalledConn) Close() error {
+	<-c.release
+	return c.Conn.Close()
+}
+
+func TestRelayFramedAbortIsNotDelayedByAStalledPeer(t *testing.T) {
+	for _, stalledFirst := range []bool{true, false} {
+		near, a := net.Pipe()
+		far, b := net.Pipe()
+		defer near.Close()
+		release := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if stalledFirst {
+				RelayFramed(ctx, &stalledConn{Conn: a, release: release}, b, 0)
+			} else {
+				RelayFramed(ctx, b, &stalledConn{Conn: a, release: release}, 0)
+			}
+		}()
+		cancel()
+		_ = far.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := far.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("healthy end still open behind a stalled one: %v", err)
+		}
+		close(release)
+		expectRelayEnd(t, done)
+	}
+}

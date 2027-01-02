@@ -356,9 +356,19 @@ func TestRestrictedExecAndSFTPArePinned(t *testing.T) {
 	}
 	cfg := <-seen
 	if cfg.User != "1000:1000" || cfg.WorkingDir != "/workspace" || cfg.Tty || cfg.Cmd[0] != "/noli/bin/noli-bridge" ||
-		cfg.Cmd[len(cfg.Cmd)-1] != command || !slices.Contains(cfg.Cmd, "--flow-control") {
+		!slices.Equal(cfg.Cmd[len(cfg.Cmd)-3:], []string{"-c", "--", command}) || !slices.Contains(cfg.Cmd, "--flow-control") {
 		t.Fatalf("exec config: %+v", cfg)
 	}
+
+	// A command that starts with a dash is run (and not found), not read as a shell option.
+	_, reader, reply = meshRequest(t, endpoint, `{"version":1,"op":"exec_stdio","thread_id":"t","generation":1,"command":"-no-such-command"}`)
+	if !reply.OK {
+		t.Fatalf("dash command: %+v", reply)
+	}
+	if _, stderr, exit := readExec(t, reader); exit != 127 {
+		t.Fatalf("dash command: exit %d, %s", exit, stderr)
+	}
+	<-seen
 
 	_, _, reply = meshRequest(t, endpoint, `{"version":1,"op":"exec_stdio","thread_id":"t","generation":1,"shell":true,"tty":true,"cols":120,"rows":40}`)
 	if !reply.OK {
@@ -382,6 +392,154 @@ func TestRestrictedExecAndSFTPArePinned(t *testing.T) {
 	_, _ = conn.Write(append(frame(1, "\x00\x01binary"), frame(6, "")...))
 	if stdout, _, exit := readExec(t, reader); string(stdout) != "\x00\x01binary" || exit != 0 {
 		t.Fatalf("sftp bytes %q exit %d", stdout, exit)
+	}
+}
+
+func TestRestrictedExecGetsNodeGitSettings(t *testing.T) {
+	b, endpoint, seen := restrictedExecBroker(t)
+	git := []string{"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=credential.helper", "GIT_CONFIG_VALUE_0=",
+		"GIT_CONFIG_KEY_1=url.http://127.0.0.1:18082/git/example.com/.insteadOf", "GIT_CONFIG_VALUE_1=https://example.com/", "GIT_TERMINAL_PROMPT=0"}
+	b.containers["t"].policy = NewEgressPolicy(nil, nil, nil)
+	update := func(env []string) ControlResponse {
+		return control(t, b, ControlRequest{Op: "update_policy", ThreadID: "t", RestrictedEnv: env})
+	}
+	execEnv := func() []string {
+		_, reader, reply := meshRequest(t, endpoint, `{"version":1,"op":"exec_stdio","thread_id":"t","generation":1,"command":"printf %s \"$GIT_CONFIG_COUNT\""}`)
+		if !reply.OK {
+			t.Fatalf("exec: %+v", reply)
+		}
+		readExec(t, reader)
+		return (<-seen).Env
+	}
+	if resp := update(git); !resp.OK {
+		t.Fatalf("update_policy: %+v", resp)
+	}
+	// An update that does not mention the settings keeps them.
+	if resp := update(nil); !resp.OK {
+		t.Fatal(resp)
+	}
+	env := execEnv()
+	for _, want := range append(slices.Clone(git), restrictedExecEnv...) {
+		if !slices.Contains(env, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+
+	for name, bad := range map[string][]string{
+		"foreign key":     append(slices.Clone(git), "LD_PRELOAD=/x"),
+		"pinned key":      {"PATH=/x"},
+		"other git key":   {"GIT_SSH_COMMAND=/x"},
+		"uncounted pair":  append(slices.Clone(git), "GIT_CONFIG_KEY_2=a.b", "GIT_CONFIG_VALUE_2=c"),
+		"missing value":   {"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=a.b"},
+		"no count":        {"GIT_CONFIG_KEY_0=a.b", "GIT_CONFIG_VALUE_0=c"},
+		"padded index":    {"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_00=a.b", "GIT_CONFIG_VALUE_00=c"},
+		"bad count":       {"GIT_CONFIG_COUNT=+1", "GIT_CONFIG_KEY_0=a.b", "GIT_CONFIG_VALUE_0=c"},
+		"huge count":      {"GIT_CONFIG_COUNT=100000"},
+		"duplicate":       {"GIT_TERMINAL_PROMPT=0", "GIT_TERMINAL_PROMPT=0"},
+		"prompt value":    {"GIT_TERMINAL_PROMPT=yes"},
+		"control byte":    {"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=a.b", "GIT_CONFIG_VALUE_0=c\nd"},
+		"invalid utf-8":   {"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=a.b", "GIT_CONFIG_VALUE_0=\xff"},
+		"oversized value": {"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=a.b", "GIT_CONFIG_VALUE_0=" + strings.Repeat("a", 5000)},
+		"no equals":       {"GIT_TERMINAL_PROMPT"},
+	} {
+		if err := validateRestrictedGitEnv(bad); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	bad := []string{"LD_PRELOAD=/x"}
+	if resp := update(bad); resp.ErrorCode != "invalid_restricted_env" {
+		t.Errorf("update_policy: %+v", resp)
+	}
+	if resp := control(t, b, ControlRequest{Op: "attach", ThreadID: "new", ContainerID: "c", HarnessUser: "1000:1000", RestrictedEnv: bad}); resp.ErrorCode != "invalid_restricted_env" {
+		t.Errorf("attach: %+v", resp)
+	}
+	// Mesh can neither send the field nor set the variables.
+	for _, extra := range []string{`"restricted_env":["GIT_TERMINAL_PROMPT=0"]`, `"env":["GIT_CONFIG_COUNT=0"]`} {
+		if _, _, reply := meshRequest(t, endpoint, `{"version":1,"op":"exec_stdio","thread_id":"t","generation":1,"command":"id",`+extra+`}`); reply.OK {
+			t.Errorf("accepted %s from Mesh", extra)
+		}
+	}
+
+	// An explicit empty list clears them. omitempty would drop it, so this goes out as raw JSON.
+	var cleared ControlRequest
+	_ = json.Unmarshal([]byte(`{"op":"update_policy","thread_id":"t","restricted_env":[]}`), &cleared)
+	if resp := b.handleUpdatePolicy(cleared); !resp.OK {
+		t.Fatal(resp)
+	}
+	if env := execEnv(); slices.Contains(env, git[0]) {
+		t.Fatal("cleared settings are still applied")
+	}
+}
+
+// A client that writes everything before it reads anything must not deadlock while the command still
+// consumes its input, even with more output waiting than every buffer holds.
+func TestRestrictedExecFullDuplexWithAPausedReader(t *testing.T) {
+	_, endpoint, _ := restrictedExecBroker(t)
+	const input, output = 20 << 20, 6 << 20
+	conn, reader, reply := meshRequest(t, endpoint, fmt.Sprintf(
+		`{"version":1,"op":"exec_stdio","thread_id":"t","generation":1,"command":"head -c %d /dev/zero & wc -c >&2; wait"}`, output))
+	if !reply.OK {
+		t.Fatalf("exec: %+v", reply)
+	}
+	chunk := frame(1, strings.Repeat("x", 32<<10))
+	for range input / (32 << 10) {
+		if _, err := conn.Write(chunk); err != nil {
+			t.Fatalf("upload stalled behind unread output: %v", err)
+		}
+	}
+	_, _ = conn.Write(frame(6, ""))
+	stdout, stderr, exit := readExec(t, reader)
+	if len(stdout) != output || strings.TrimSpace(string(stderr)) != fmt.Sprint(input) || exit != 0 {
+		t.Fatalf("stdout %d bytes, stderr %q, exit %d", len(stdout), stderr, exit)
+	}
+}
+
+func TestRestrictedExecControlFramesOvertakeAnUpload(t *testing.T) {
+	// A bridge that never acknowledges stdin, as for a command that never reads it.
+	got := make(chan byte, 16)
+	docker := startFakeDockerServer(t, func(_ string, _ ExecCreateConfig, conn net.Conn) {
+		for {
+			kind, _, err := containerbridge.ReadExecFrame(conn)
+			if err != nil {
+				return
+			}
+			if kind != containerbridge.ExecFrameStdin {
+				got <- kind
+			}
+		}
+	})
+	b := newTestBroker()
+	b.Docker = NewDockerClient(docker.endpoint)
+	endpoint := serveRestricted(t, b)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.mu.Lock()
+	b.containers["t"] = &attachedContainer{
+		threadID: "t", containerID: "cid", generation: 1, bridgeUID: reservedBridgeUID, harnessUser: "1000:1000",
+		capabilities: []string{containerbridge.CapExecFlowControl}, ctx: ctx, cancel: cancel,
+	}
+	b.mu.Unlock()
+	conn, _, reply := meshRequest(t, endpoint, `{"version":1,"op":"exec_stdio","thread_id":"t","generation":1,"shell":true,"tty":true,"cols":80,"rows":24}`)
+	if !reply.OK {
+		t.Fatalf("exec: %+v", reply)
+	}
+	chunk := frame(1, strings.Repeat("x", 32<<10))
+	for range (execStdinWindowBytes + execStdinHighWaterBytes/2) / (32 << 10) {
+		if _, err := conn.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _ = conn.Write(frame(7, "\x00\x64\x00\x20"))
+	_, _ = conn.Write(frame(4, "INT"))
+	for _, want := range []byte{7, 4} {
+		select {
+		case kind := <-got:
+			if kind != want {
+				t.Fatalf("frame %d, want %d", kind, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("frame %d is stuck behind stdin", want)
+		}
 	}
 }
 
@@ -447,32 +605,86 @@ func TestRestrictedExecEndsWhenAStalledClientDisconnects(t *testing.T) {
 	}
 }
 
-func TestRestrictedSocketMustBeDistinctAndPrivate(t *testing.T) {
-	b := newTestBroker()
-	dir := shortSocketTempDir(t, "noli-rst-*")
-	b.ControlSocket = filepath.Join(dir, "control.sock")
-	b.RestrictedSocket = filepath.Join(dir, ".", "control.sock")
-	if err := b.Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "must differ") {
-		t.Fatalf("shared socket: %v", err)
+// serveWithBrokenRestricted runs Serve with a restricted endpoint that cannot start, and returns its
+// capabilities as Node sees them.
+func serveWithBrokenRestricted(t *testing.T, b *Broker) func() map[string]bool {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- b.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	ping := func() map[string]bool {
+		conn, err := dialUnixSocket(ctx, b.ControlSocket)
+		if err != nil {
+			return nil
+		}
+		defer conn.Close()
+		_ = containerbridge.WriteJSONLine(conn, ControlRequest{Op: "ping"})
+		var resp ControlResponse
+		_ = containerbridge.ReadJSONLine(bufio.NewReader(conn), 64*1024, &resp)
+		return resp.Capabilities
 	}
-	if runtime.GOOS == "windows" {
-		return
+	for range 200 {
+		if ping() != nil {
+			return ping
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	b.RestrictedSocket = filepath.Join(dir, "notes")
-	if err := os.WriteFile(b.RestrictedSocket, []byte("keep"), 0o600); err != nil {
-		t.Fatal(err)
+	t.Fatal("the control socket must come up without the restricted one")
+	return nil
+}
+
+func TestRestrictedEndpointFailureLeavesTheBrokerRunning(t *testing.T) {
+	newBroker := func(t *testing.T) (*Broker, string) {
+		b := newTestBroker()
+		b.restrictedRetryBase = 10 * time.Millisecond
+		dir := shortSocketTempDir(t, "noli-rst-*")
+		_ = os.Chmod(dir, 0o700)
+		b.ControlSocket = filepath.Join(dir, "control.sock")
+		b.RestrictedSocket = filepath.Join(dir, "mesh.sock")
+		return b, dir
 	}
-	if err := b.Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "occupied") {
-		t.Fatalf("occupied path: %v", err)
-	}
-	if kept, err := os.ReadFile(b.RestrictedSocket); err != nil || string(kept) != "keep" {
-		t.Fatalf("existing file was replaced: %q %v", kept, err)
-	}
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	b.RestrictedSocket = filepath.Join(dir, "mesh.sock")
-	if err := b.Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "0700") {
-		t.Fatalf("shared directory: %v", err)
-	}
+	t.Run("same path as the control socket", func(t *testing.T) {
+		b, dir := newBroker(t)
+		b.RestrictedSocket = dir + string(filepath.Separator) + "." + string(filepath.Separator) + "control.sock"
+		if ping := serveWithBrokenRestricted(t, b); ping()["restricted_mesh"] || !ping()["c2c"] {
+			t.Fatalf("capabilities: %v", ping())
+		}
+	})
+	t.Run("an occupied path is kept", func(t *testing.T) {
+		b, _ := newBroker(t)
+		if err := os.WriteFile(b.RestrictedSocket, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ping := serveWithBrokenRestricted(t, b); ping()["restricted_mesh"] {
+			t.Fatal("restricted_mesh reported without an endpoint")
+		}
+		if kept, err := os.ReadFile(b.RestrictedSocket); err != nil || string(kept) != "keep" {
+			t.Fatalf("existing file was replaced: %q %v", kept, err)
+		}
+	})
+	t.Run("a stopping predecessor is waited for", func(t *testing.T) {
+		b, _ := newBroker(t)
+		predecessor, err := listenRestrictedSocket(b.RestrictedSocket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ping := serveWithBrokenRestricted(t, b)
+		if ping()["restricted_mesh"] {
+			t.Fatal("took over a live endpoint")
+		}
+		_ = predecessor.Close()
+		for range 500 {
+			if ping()["restricted_mesh"] {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("the endpoint never recovered")
+	})
 }

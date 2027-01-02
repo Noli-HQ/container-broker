@@ -210,18 +210,59 @@ func TestRunFramedExecFlowControl(t *testing.T) {
 		<-done
 	})
 
-	t.Run("a paused reader does not kill the command", func(t *testing.T) {
+	t.Run("a paused client neither kills the command nor delays stdin acknowledgements", func(t *testing.T) {
+		const total = containerbridge.ExecOutputWindowBytes + 300000
 		inR, inW := io.Pipe()
 		defer inW.Close()
 		outR, outW := io.Pipe()
-		done := run("head -c 300000 /dev/zero; echo done >&2", inR, outW)
-		time.Sleep(time.Second) // five wedge timeouts
+		done := run(fmt.Sprintf("(head -c %d /dev/zero; echo done >&2) & cat >/dev/null; wait", total), inR, outW)
 		var stdout, stderr bytes.Buffer
-		for {
-			kind, payload, err := containerbridge.ReadExecFrame(outR)
-			if err != nil {
-				t.Fatal(err)
+		// Take output without acknowledging it until the window is full, for five wedge timeouts.
+		resume := time.After(time.Second)
+		frames := make(chan [2]any)
+		go func() {
+			for {
+				kind, payload, err := containerbridge.ReadExecFrame(outR)
+				if err != nil {
+					close(frames)
+					return
+				}
+				frames <- [2]any{kind, payload}
 			}
+		}()
+		acked, sent := 0, false
+	paused:
+		for {
+			select {
+			case f := <-frames:
+				switch f[0].(byte) {
+				case containerbridge.ExecFrameStdout:
+					stdout.Write(f[1].([]byte))
+				case containerbridge.ExecFrameStdinAck:
+					acked += int(binary.BigEndian.Uint32(f[1].([]byte)))
+				default:
+					t.Fatalf("frame %v while paused", f[0])
+				}
+				// Output stops within one read of the window: a read that would exceed it waits.
+				if stdout.Len() > containerbridge.ExecOutputWindowBytes-32<<10 && !sent {
+					sent = true
+					go func() {
+						_ = containerbridge.WriteExecFrame(inW, containerbridge.ExecFrameStdin, []byte("input"))
+						_ = containerbridge.WriteExecFrame(inW, containerbridge.ExecFrameEOF, nil)
+					}()
+				}
+			case <-resume:
+				break paused
+			}
+		}
+		if !sent || stdout.Len() > containerbridge.ExecOutputWindowBytes || acked != 5 {
+			t.Fatalf("paused with %d output bytes and %d stdin bytes acknowledged", stdout.Len(), acked)
+		}
+		var ack [4]byte
+		binary.BigEndian.PutUint32(ack[:], uint32(stdout.Len()))
+		_ = containerbridge.WriteExecFrame(inW, containerbridge.ExecFrameOutputAck, ack[:])
+		for f := range frames {
+			kind, payload := f[0].(byte), f[1].([]byte)
 			if kind == containerbridge.ExecFrameStdout {
 				stdout.Write(payload)
 			} else if kind == containerbridge.ExecFrameStderr {
@@ -233,7 +274,7 @@ func TestRunFramedExecFlowControl(t *testing.T) {
 				break
 			}
 		}
-		if stdout.Len() != 300000 || stderr.String() != "done\n" {
+		if stdout.Len() != total || stderr.String() != "done\n" {
 			t.Fatalf("stdout %d bytes, stderr %q", stdout.Len(), stderr.String())
 		}
 		<-done

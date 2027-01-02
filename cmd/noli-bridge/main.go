@@ -332,7 +332,8 @@ const (
 // never depend on Docker half-close, Docker TTY mode, or host-vs-container PID namespaces.
 //
 // With flow set, the bridge acknowledges consumed stdin so the broker can hold back a slow command's
-// input instead of overflowing, and a client may pause reading output indefinitely.
+// input instead of overflowing, and holds back output the client has not accepted, so a paused client
+// is never mistaken for a wedged transport.
 func runFramedExec(args []string, tty bool, cols, rows uint16, flow bool) int {
 	if err := containerbridge.SetNonDumpable(); err != nil {
 		fmt.Fprintf(os.Stderr, "noli-bridge run: SetNonDumpable failed: %v\n", err)
@@ -476,18 +477,7 @@ func runFramedExecIOOpts(
 		return err
 	}
 
-	// Under flow control a stalled output write means the client paused, so the wedge limits apply
-	// only once the broker itself is gone. wedged is closed by the watchdog when they trip.
-	wedged := make(chan struct{})
-	var brokerGone atomic.Bool
-	wedgeExpired := func() <-chan time.Time {
-		if flow {
-			return nil
-		}
-		return time.After(writeWedgeTimeout)
-	}
-
-	writeFrameBounded := func(kind byte, payload []byte) bool {
+	writeFrameBounded := func(kind byte, payload []byte, timeout time.Duration) bool {
 		done := make(chan error, 1)
 		go func() {
 			done <- writeFrame(kind, payload)
@@ -495,9 +485,7 @@ func runFramedExecIOOpts(
 		select {
 		case err := <-done:
 			return err == nil
-		case <-wedgeExpired():
-			return false
-		case <-wedged:
+		case <-time.After(timeout):
 			return false
 		}
 	}
@@ -513,12 +501,12 @@ func runFramedExecIOOpts(
 			_ = stderrR.Close()
 			_ = stderrW.Close()
 		}
-		if !writeFrameBounded(containerbridge.ExecFrameStderr, []byte(err.Error()+"\n")) {
+		if !writeFrameBounded(containerbridge.ExecFrameStderr, []byte(err.Error()+"\n"), writeWedgeTimeout) {
 			return 1
 		}
 		var codeBuf [4]byte
 		binary.BigEndian.PutUint32(codeBuf[:], 127)
-		if !writeFrameBounded(containerbridge.ExecFrameExit, codeBuf[:]) {
+		if !writeFrameBounded(containerbridge.ExecFrameExit, codeBuf[:], writeWedgeTimeout) {
 			return 1
 		}
 		return 0
@@ -532,6 +520,8 @@ func runFramedExecIOOpts(
 		_ = stderrW.Close()
 	}
 
+	credit := newOutputCredit(flow)
+	defer credit.close()
 	childPID := cmd.Process.Pid
 	doneCh := make(chan struct{})
 	drainDone := make(chan struct{})
@@ -574,10 +564,9 @@ func runFramedExecIOOpts(
 			case <-drainDone:
 				return
 			case <-wt.C:
-				if inWriteCount.Load() > 0 && (!flow || brokerGone.Load()) {
+				if inWriteCount.Load() > 0 {
 					if ws := writeStartNano.Load(); ws > 0 && time.Duration(nowMono()-ws) >= writeWedgeTimeout {
 						transportWedged.Store(true)
-						close(wedged)
 						closeReaders()
 						if !childExited.Load() {
 							if tty {
@@ -685,7 +674,7 @@ func runFramedExecIOOpts(
 		for {
 			kind, payload, err := containerbridge.ReadExecFrame(br)
 			if err != nil {
-				brokerGone.Store(true)
+				credit.close()
 				closeStdinQueue()
 				select {
 				case <-doneCh:
@@ -743,6 +732,10 @@ func runFramedExecIOOpts(
 				}
 			case containerbridge.ExecFrameEOF:
 				closeStdinQueue()
+			case containerbridge.ExecFrameOutputAck:
+				if len(payload) == 4 {
+					credit.release(int(binary.BigEndian.Uint32(payload)))
+				}
 			case containerbridge.ExecFrameSignal:
 				sendSignal(string(payload))
 			case containerbridge.ExecFrameResize:
@@ -772,6 +765,7 @@ func runFramedExecIOOpts(
 				if exited {
 					postExitBytes += n
 				}
+				credit.acquire(n)
 				if werr := writeFrame(kind, buf[:n]); werr != nil {
 					return
 				}
@@ -826,7 +820,7 @@ func runFramedExecIOOpts(
 				if transportWedged.Load() {
 					break drainLoop
 				}
-				if inWriteCount.Load() > 0 {
+				if inWriteCount.Load() > 0 || credit.waiting() {
 					continue
 				}
 				readWaitTotal += delta
@@ -834,9 +828,8 @@ func runFramedExecIOOpts(
 					closeReaders()
 					select {
 					case <-pumpsDone:
-					case <-wedgeExpired():
+					case <-time.After(writeWedgeTimeout):
 						transportWedged.Store(true)
-					case <-wedged:
 					}
 					break drainLoop
 				}
@@ -850,9 +843,8 @@ func runFramedExecIOOpts(
 		if !transportWedged.Load() {
 			select {
 			case <-pumpsDone:
-			case <-wedgeExpired():
+			case <-time.After(writeWedgeTimeout):
 				transportWedged.Store(true)
-			case <-wedged:
 			}
 		}
 	}
@@ -865,6 +857,7 @@ func runFramedExecIOOpts(
 		if !writeFrameBounded(
 			containerbridge.ExecFrameStderr,
 			[]byte(fmt.Sprintf("noli-bridge: exec stdin buffer exceeded %d bytes; aborting process\n", maxQueuedStdinBytes)),
+			writeWedgeTimeout,
 		) {
 			return 1
 		}
@@ -874,7 +867,7 @@ func runFramedExecIOOpts(
 	}
 	var codeBuf [4]byte
 	binary.BigEndian.PutUint32(codeBuf[:], uint32(exitCode))
-	if !writeFrameBounded(containerbridge.ExecFrameExit, codeBuf[:]) {
+	if !writeFrameBounded(containerbridge.ExecFrameExit, codeBuf[:], writeWedgeTimeout) {
 		return 1
 	}
 	return 0

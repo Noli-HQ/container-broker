@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/Noli-HQ/container-broker/internal/containerbridge"
+	"github.com/hashicorp/yamux"
 )
 
 const (
@@ -63,6 +66,22 @@ type c2cBinding struct {
 	installed bool
 	streams   int
 	wg        sync.WaitGroup
+}
+
+// C2CBindingInfo describes one installed listener. Authority and expiry stay with Node.
+type C2CBindingInfo struct {
+	GrantID    string `json:"grant_id"`
+	ListenPort int    `json:"listen_port"`
+}
+
+// C2CWatchFrame is one c2c_watch line. Node compares it with what it wants installed: a grant that is
+// missing was withdrawn here, usually because the bulk lane dropped and BulkEpoch changed.
+type C2CWatchFrame struct {
+	OK         bool             `json:"ok,omitempty"`
+	Type       string           `json:"type"`
+	Generation int64            `json:"generation"`
+	BulkEpoch  int64            `json:"bulk_epoch"`
+	Bindings   []C2CBindingInfo `json:"bindings"`
 }
 
 type c2cRegistry struct {
@@ -134,7 +153,8 @@ func parseC2CSpec(req ControlRequest) (c2cSpec, string, error) {
 		if !isLowerHex(req.GrantID, 64) {
 			return c2cSpec{}, "invalid_request", errors.New("mesh grant_id must be 64 lowercase hex characters")
 		}
-		if !filepath.IsAbs(req.MeshC2CEndpoint) && !strings.HasPrefix(req.MeshC2CEndpoint, `\\.\pipe\`) {
+		namedPipe := runtime.GOOS == "windows" && strings.HasPrefix(req.MeshC2CEndpoint, `\\.\pipe\`)
+		if !namedPipe && !filepath.IsAbs(req.MeshC2CEndpoint) {
 			return c2cSpec{}, "invalid_request", errors.New("mesh_c2c_endpoint must be an absolute path")
 		}
 		spec.meshEndpoint = req.MeshC2CEndpoint
@@ -204,10 +224,16 @@ func (b *Broker) handleC2CBind(ctx context.Context, req ControlRequest) ControlR
 	if binding.err != nil {
 		return c2cError(binding.code, binding.err.Error())
 	}
-	if binding.ctx.Err() != nil {
+	if !binding.live() {
 		return c2cError("revoked", "grant was revoked")
 	}
 	return ControlResponse{OK: true, ListenPort: binding.port}
+}
+
+// live reports whether the grant still stands. It asks both containers directly, because the hook
+// that revokes the binding when one ends runs on its own goroutine.
+func (binding *c2cBinding) live() bool {
+	return binding.ctx.Err() == nil && (binding.target == nil || binding.target.context().Err() == nil)
 }
 
 // reserve returns the grant's live binding or creates one that revoke ends as soon as either
@@ -215,6 +241,10 @@ func (b *Broker) handleC2CBind(ctx context.Context, req ControlRequest) ControlR
 func (r *c2cRegistry) reserve(spec c2cSpec, source, target *attachedContainer, revoke func(*c2cBinding)) (*c2cBinding, bool, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Either container may have been detached since the caller looked it up.
+	if source.context().Err() != nil || target != nil && target.context().Err() != nil {
+		return nil, false, "not_attached", errors.New("container not attached")
+	}
 	if existing := r.byGrant[spec.grantID]; existing != nil {
 		if existing.spec != spec || existing.source != source || existing.target != target {
 			return nil, false, "grant_conflict", errors.New("grant is already bound differently")
@@ -271,6 +301,7 @@ func (r *c2cRegistry) remove(binding *c2cBinding) bool {
 	for _, stop := range unhook {
 		stop()
 	}
+	binding.source.c2cChanges.notify()
 	return installed
 }
 
@@ -289,35 +320,68 @@ func (b *Broker) installC2C(binding *c2cBinding) {
 		binding.err = err
 		b.c2c.remove(binding)
 		// The bridge may have bound the listener even though its reply never arrived.
-		closeC2CListener(binding)
+		_ = closeC2CListener(binding)
 		return
 	}
 
 	b.c2c.mu.Lock()
-	live := b.c2c.byListener[binding.listenerID] == binding && binding.ctx.Err() == nil
+	live := b.c2c.byListener[binding.listenerID] == binding && binding.live()
 	binding.installed = live
+	if live {
+		binding.port = res.ListenPort
+	}
 	b.c2c.mu.Unlock()
 	if !live {
 		binding.code, binding.err = "revoked", errors.New("grant was revoked")
 		b.c2c.remove(binding)
-		closeC2CListener(binding)
+		_ = closeC2CListener(binding)
 		return
 	}
-	binding.port = res.ListenPort
+	binding.source.c2cChanges.notify()
 }
 
 // revokeC2C removes binding and closes its listener. Authority ends before the listener RPC, so an
 // unresponsive source container cannot prolong it.
 func (b *Broker) revokeC2C(binding *c2cBinding) {
 	if b.c2c.remove(binding) {
-		closeC2CListener(binding)
+		_ = closeC2CListener(binding)
 	}
 }
 
-func closeC2CListener(binding *c2cBinding) {
+// closeC2CListener fails only if the bridge may still hold the listener. A dead lane took it along.
+func closeC2CListener(binding *c2cBinding) error {
 	ctx, cancel := context.WithTimeout(binding.source.context(), c2cDrainTimeout)
 	defer cancel()
-	_, _ = c2cListenerRPC(ctx, binding.source, containerbridge.StreamKindC2CClose, binding.listenerID)
+	_, err := c2cListenerRPC(ctx, binding.source, containerbridge.StreamKindC2CClose, binding.listenerID)
+	if session := binding.source.getBulkSession(); session == nil || session.IsClosed() || binding.source.context().Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// openStreamContext is session.OpenStream that gives up with ctx. On a stalled lane OpenStream waits
+// for the peer to accept earlier streams, or ten seconds to write; a late stream is closed.
+func openStreamContext(ctx context.Context, session *yamux.Session) (*yamux.Stream, error) {
+	type result struct {
+		stream *yamux.Stream
+		err    error
+	}
+	opened := make(chan result, 1)
+	go func() {
+		stream, err := session.OpenStream()
+		opened <- result{stream, err}
+	}()
+	select {
+	case r := <-opened:
+		return r.stream, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-opened; r.err == nil {
+				_ = r.stream.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 func c2cListenerRPC(ctx context.Context, ac *attachedContainer, kind containerbridge.StreamKind, listenerID string) (containerbridge.C2CListenResult, error) {
@@ -326,11 +390,14 @@ func c2cListenerRPC(ctx context.Context, ac *attachedContainer, kind containerbr
 	if session == nil || session.IsClosed() {
 		return res, errors.New("bulk lane is unavailable")
 	}
-	stream, err := session.OpenStream()
+	ctx, cancel := context.WithTimeout(ctx, c2cListenerRPCTimeout)
+	defer cancel()
+	stream, err := openStreamContext(ctx, session)
 	if err != nil {
-		return res, errors.New("bulk lane is unavailable")
+		return res, fmt.Errorf("bulk lane is unavailable: %w", err)
 	}
-	defer stream.Close()
+	// Close may wait on a stalled lane too, and nothing here depends on it.
+	defer func() { go stream.Close() }()
 	_ = stream.SetDeadline(time.Now().Add(c2cListenerRPCTimeout))
 	stop := context.AfterFunc(ctx, func() { _ = stream.SetDeadline(time.Unix(1, 0)) })
 	defer stop()
@@ -343,8 +410,10 @@ func c2cListenerRPC(ctx context.Context, ac *attachedContainer, kind containerbr
 	return res, nil
 }
 
-// handleC2CUnbind revokes a grant: when it replies, the listener is gone and every connection made
-// through it is closed. An unknown grant succeeds, so a retried revocation is harmless.
+// handleC2CUnbind revokes a grant. An OK reply means the listener is gone and every connection made
+// through it is closed. "drain_timeout" means the grant is already powerless, so nothing new is
+// admitted, but a stalled lane has not confirmed the teardown yet. An unknown grant succeeds, so a
+// retried revocation is harmless.
 func (b *Broker) handleC2CUnbind(req ControlRequest) ControlResponse {
 	if req.GrantID == "" {
 		return c2cError("invalid_request", "grant_id is required")
@@ -359,18 +428,79 @@ func (b *Broker) handleC2CUnbind(req ControlRequest) ControlResponse {
 		req.SourceGeneration != nil && *req.SourceGeneration != binding.spec.sourceGeneration {
 		return c2cError("grant_conflict", "grant is bound to another source")
 	}
-	b.revokeC2C(binding)
-	drained := make(chan struct{})
+	installed := b.c2c.remove(binding)
+	drained := make(chan error, 1)
 	go func() {
+		var err error
+		if installed {
+			err = closeC2CListener(binding)
+		}
 		<-binding.ready
 		binding.wg.Wait()
-		close(drained)
+		drained <- err
 	}()
 	select {
-	case <-drained:
-	case <-time.After(c2cDrainTimeout):
+	case err := <-drained:
+		if err == nil {
+			return ControlResponse{OK: true}
+		}
+	case <-time.After(c2cDrainTimeout + c2cDrainTimeout/2):
 	}
-	return ControlResponse{OK: true}
+	return c2cError("drain_timeout", "grant is revoked but its connections are still closing")
+}
+
+// bindingsOf lists ac's installed listeners in a stable order.
+func (r *c2cRegistry) bindingsOf(ac *attachedContainer) []C2CBindingInfo {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := []C2CBindingInfo{}
+	for _, binding := range r.byGrant {
+		if binding.source == ac && binding.installed {
+			out = append(out, C2CBindingInfo{GrantID: binding.spec.grantID, ListenPort: binding.port})
+		}
+	}
+	slices.SortFunc(out, func(a, b C2CBindingInfo) int { return strings.Compare(a.GrantID, b.GrantID) })
+	return out
+}
+
+func (b *Broker) c2cSource(req ControlRequest) (*attachedContainer, ControlResponse, bool) {
+	if req.ThreadID == "" || !validGeneration(req.Generation) {
+		return nil, c2cError("invalid_request", "thread_id and generation are required"), false
+	}
+	ac, code, err := b.attachedGeneration(req.ThreadID, *req.Generation)
+	if err != nil {
+		return nil, c2cError(code, err.Error()), false
+	}
+	return ac, ControlResponse{}, true
+}
+
+func (b *Broker) handleC2CList(req ControlRequest) ControlResponse {
+	ac, refusal, ok := b.c2cSource(req)
+	if !ok {
+		return refusal
+	}
+	return ControlResponse{OK: true, BulkEpoch: ac.bulkEpoch.Load(), C2CBindings: b.c2c.bindingsOf(ac)}
+}
+
+// handleC2CWatch streams the source container's bindings, like blocked_watch. The stream ending
+// means the container was detached, which withdraws them all.
+func (b *Broker) handleC2CWatch(ctx context.Context, conn net.Conn, req ControlRequest) {
+	ac, refusal, ok := b.c2cSource(req)
+	if !ok {
+		_ = writeControlJSONBounded(ctx, nil, conn, refusal)
+		return
+	}
+	dirty, unsubscribe := ac.c2cChanges.subscribe()
+	defer unsubscribe()
+	b.followAttachment(ctx, conn, ac, dirty, nil, func(kind string) any {
+		return C2CWatchFrame{
+			OK:         kind == "snapshot",
+			Type:       kind,
+			Generation: ac.generation,
+			BulkEpoch:  ac.bulkEpoch.Load(),
+			Bindings:   b.c2c.bindingsOf(ac),
+		}
+	})
 }
 
 // closeC2CForContainer revokes every grant that uses ac as its source or target. Listener RPCs to
@@ -395,7 +525,7 @@ func (b *Broker) closeC2CWhere(match func(*c2cBinding) bool) {
 	b.c2c.mu.Unlock()
 	for _, binding := range matched {
 		if b.c2c.remove(binding) {
-			go closeC2CListener(binding)
+			go func() { _ = closeC2CListener(binding) }()
 		}
 	}
 }
@@ -481,7 +611,7 @@ func (b *Broker) dialRestricted(ctx context.Context, threadID string, generation
 func dialMeshC2C(ctx context.Context, spec c2cSpec) (net.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, meshC2CDialTimeout)
 	defer cancel()
-	conn, err := dialUnixSocket(dialCtx, spec.meshEndpoint)
+	conn, err := dialVerified(dialCtx, spec.meshEndpoint)
 	if err != nil {
 		return nil, errors.New("mesh C2C endpoint is unavailable")
 	}

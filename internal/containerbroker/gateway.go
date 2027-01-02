@@ -35,6 +35,8 @@ type GatewayProxy struct {
 	publicClient  *http.Client
 	privateOnce   sync.Once
 	privateClient *http.Client
+
+	models modelRequests
 }
 
 func (gp *GatewayProxy) clientForUpstream(allowPrivate bool) *http.Client {

@@ -72,6 +72,7 @@ func runServe(args []string) int {
 		return 2
 	}
 
+	restrictUmask()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
