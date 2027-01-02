@@ -1337,6 +1337,12 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 	}
 
 	var stubWriteMu sync.Mutex
+	var clientTeardownBounded atomic.Bool
+	boundClientTeardown := func() {
+		if clientTeardownBounded.CompareAndSwap(false, true) {
+			_ = conn.SetWriteDeadline(time.Now().Add(1 * time.Second))
+		}
+	}
 	writeToStub := func(kind byte, payload []byte) error {
 		stubWriteMu.Lock()
 		defer stubWriteMu.Unlock()
@@ -1508,10 +1514,9 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 				if !ok {
 					if overflowed {
 						terminateExec(false)
+						boundClientTeardown()
 						stubWriteMu.Lock()
-						_ = conn.SetWriteDeadline(time.Now().Add(1 * time.Second))
 						_ = containerbridge.WriteExecFrame(conn, containerbridge.ExecFrameStderr, []byte("noli-container-broker: exec stdin queue exceeded 16 MiB; aborting exec\n"))
-						_ = conn.SetWriteDeadline(time.Time{})
 						stubWriteMu.Unlock()
 					}
 					return
@@ -1523,6 +1528,7 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 						if !ok {
 							if overflowed {
 								terminateExec(false)
+								boundClientTeardown()
 							}
 							return
 						}
@@ -1558,6 +1564,7 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 	// terminateExec(false) against defer rawExec.Close().
 	wasNormalExit := gotExit.Swap(true)
 	if !wasNormalExit {
+		boundClientTeardown()
 		var codeBuf [4]byte
 		binary.BigEndian.PutUint32(codeBuf[:], uint32(1))
 		_ = writeToStub(containerbridge.ExecFrameExit, codeBuf[:])

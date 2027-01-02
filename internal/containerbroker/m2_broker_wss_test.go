@@ -1774,6 +1774,77 @@ func TestExecStdioOver64FramesBehindWedgedWriterClientDisconnectTeardown(t *test
 	}
 }
 
+func TestExecStdioOverflowWithNonReadingClientDoesNotHang(t *testing.T) {
+	// Reproduce a client that stops reading stdout (blocking demux's writeToStub while holding
+	// stubWriteMu) and then overflows the 16 MiB stdin queue behind a wedged Docker exec writer:
+	// setting the client write deadline BEFORE acquiring stubWriteMu and retaining it through the
+	// synthetic exit write must unwind both the blocked stdout write and handleExecStdio promptly!
+	bridgeUnblock := make(chan struct{})
+	defer close(bridgeUnblock)
+	stdoutWritten := make(chan struct{})
+
+	fds := startFakeDockerServer(t, func(_ string, _ ExecCreateConfig, conn net.Conn) {
+		var frame bytes.Buffer
+		_ = containerbridge.WriteExecFrame(&frame, containerbridge.ExecFrameStdout, []byte("blocked-stdout-frame"))
+		_ = writeDockerStdoutFrame(conn, frame.Bytes())
+		close(stdoutWritten)
+		<-bridgeUnblock
+	})
+
+	broker := NewBroker("test", "", "", fds.endpoint)
+	acCtx, acCancel := context.WithCancel(context.Background())
+	defer acCancel()
+	broker.containers["t-ovf-stall"] = &attachedContainer{
+		threadID:    "t-ovf-stall",
+		containerID: "cid-ovf-stall",
+		generation:  1,
+		bridgeUID:   65532,
+		harnessUser: "1000:1000",
+		ctx:         acCtx,
+		cancel:      acCancel,
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	execDone := make(chan struct{})
+	go func() {
+		defer close(execDone)
+		broker.handleControlConn(context.Background(), c2)
+	}()
+
+	_ = containerbridge.WriteJSONLine(c1, ControlRequest{
+		Op:       "exec_stdio",
+		ThreadID: "t-ovf-stall",
+		Cmd:      []string{"/bin/cat"},
+	})
+	var ack ControlResponse
+	if err := containerbridge.ReadJSONLine(bufio.NewReader(c1), 8192, &ack); err != nil || !ack.OK {
+		t.Fatalf("exec_stdio ack failed: %+v err=%v", ack, err)
+	}
+
+	select {
+	case <-stdoutWritten:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fake docker exec did not emit stdout frame")
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	go func() {
+		chunk := bytes.Repeat([]byte("Q"), 1024*1024)
+		for range 18 {
+			if err := containerbridge.WriteExecFrame(c1, containerbridge.ExecFrameStdin, chunk); err != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-execDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handleExecStdio hung on queue overflow with non-reading client holding stubWriteMu")
+	}
+}
+
 func TestBulkRecoveryPortMismatchTaintsAndDetaches(t *testing.T) {
 	var bulkAttempts atomic.Int32
 	fds := startFakeDockerServer(t, func(_ string, cfg ExecCreateConfig, conn net.Conn) {
