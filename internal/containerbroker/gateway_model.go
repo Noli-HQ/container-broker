@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -173,6 +174,7 @@ type modelRequest struct {
 	serverID string
 	client   net.Conn
 	cancel   context.CancelCauseFunc
+	revoked  atomic.Bool
 }
 
 type modelRequests struct {
@@ -207,6 +209,10 @@ func (gp *GatewayProxy) RevokeModel(serverID string) {
 	gp.models.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, req := range matched {
+		// The mark comes first: the deadline can fail the upstream call before cancel gives it a cause,
+		// and a yamux stream with window left ignores an expired write deadline.
+		req.revoked.Store(true)
+		_ = req.client.SetDeadline(time.Unix(1, 0))
 		req.cancel(errModelRevoked)
 		wg.Go(func() { containerbridge.AbortConn(req.client) })
 	}
@@ -327,7 +333,13 @@ func (gp *GatewayProxy) handleModelRequest(ctx context.Context, client net.Conn,
 	}
 	reqCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	defer gp.models.track(&modelRequest{serverID: serverID, client: client, cancel: cancel})()
+	tracked := &modelRequest{serverID: serverID, client: client, cancel: cancel}
+	defer gp.models.track(tracked)()
+	// Once access is revoked, the client leaves or the container stops, there is nobody to answer. A
+	// late error response would only make a revocation look like an upstream fault.
+	abandoned := func() bool {
+		return tracked.revoked.Load() || reqCtx.Err() != nil && !errors.Is(context.Cause(reqCtx), errModelFirstByteTimeout)
+	}
 
 	auth, err := gp.AuthorizeModel(reqCtx, ModelAuthRequest{
 		Version:     containerbridge.IngressProtocolVersion,
@@ -338,7 +350,7 @@ func (gp *GatewayProxy) handleModelRequest(ctx context.Context, client net.Conn,
 		Method:      inReq.Method,
 		RawTarget:   inReq.RequestURI,
 	})
-	if reqCtx.Err() != nil {
+	if abandoned() {
 		return
 	}
 	if err != nil {
@@ -394,6 +406,9 @@ func (gp *GatewayProxy) handleModelRequest(ctx context.Context, client net.Conn,
 	firstByte.Stop()
 	clearTrace()
 	if err != nil {
+		if abandoned() {
+			return
+		}
 		if errors.Is(context.Cause(reqCtx), errModelFirstByteTimeout) {
 			_ = writeHTTPResponse(client, http.StatusGatewayTimeout, "model server did not respond in time")
 			return
@@ -402,6 +417,9 @@ func (gp *GatewayProxy) handleModelRequest(ctx context.Context, client net.Conn,
 		return
 	}
 	defer resp.Body.Close()
+	if abandoned() {
+		return
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 && resp.StatusCode <= 399 {
 		_ = writeHTTPResponse(client, http.StatusBadGateway, fmt.Sprintf("model server response %d rejected", resp.StatusCode))
 		return

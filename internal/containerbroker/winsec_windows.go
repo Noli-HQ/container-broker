@@ -18,7 +18,11 @@ import (
 // use this broker's endpoint. Every check reads through an open handle, so replacing the path after
 // the open cannot redirect it.
 
-var errNotPrivate = errors.New("not a private object of this user")
+var (
+	errNotPrivate = errors.New("not a private object of this user")
+	// errNotProtected: private today, but its parent could still grant others access later.
+	errNotProtected = errors.New("directory inherits its parent's permissions")
+)
 
 const (
 	systemSID         = "S-1-5-18"
@@ -37,6 +41,34 @@ var currentUserSID = sync.OnceValues(func() (string, error) {
 	}
 	return user.User.Sid.String(), nil
 })
+
+// currentOwnerSID is who owns objects this process creates without naming an owner: the user, or
+// BUILTIN\Administrators when elevated.
+var currentOwnerSID = sync.OnceValues(func() (string, error) {
+	token := windows.GetCurrentProcessToken()
+	var length uint32
+	_ = windows.GetTokenInformation(token, windows.TokenOwner, nil, 0, &length)
+	if length == 0 {
+		return "", errNotPrivate
+	}
+	// TOKEN_OWNER is a SID pointer followed by the SID; uint64 storage keeps the pointer aligned.
+	buffer := make([]uint64, (length+7)/8)
+	if err := windows.GetTokenInformation(token, windows.TokenOwner, (*byte)(unsafe.Pointer(&buffer[0])), uint32(len(buffer)*8), &length); err != nil {
+		return "", err
+	}
+	return (*struct{ Owner *windows.SID })(unsafe.Pointer(&buffer[0])).Owner.String(), nil
+})
+
+// ownedByCurrentUser accepts this user and this process's default owner. An ordinary process's
+// default owner is the user, so only an elevated one also trusts what Administrators own.
+func ownedByCurrentUser(owner string) (bool, error) {
+	user, err := currentUserSID()
+	if err != nil || owner == user {
+		return err == nil, err
+	}
+	defaultOwner, err := currentOwnerSID()
+	return err == nil && owner == defaultOwner, err
+}
 
 // openPath opens path without following a link, and lets a pipe server found there identify this
 // process but never impersonate it.
@@ -100,7 +132,8 @@ func handleOwner(handle windows.Handle, kind windows.SE_OBJECT_TYPE) (string, er
 }
 
 // checkPrivate requires file to be a real file or directory that this user owns and no other account
-// can use. A directory must also protect what is created inside it.
+// can use. A directory must also protect what is created inside it; errNotProtected is the only thing
+// wrong with one that merely inherits its permissions.
 func checkPrivate(file *os.File, directory bool) error {
 	handle := windows.Handle(file.Fd())
 	var info windows.ByHandleFileInformation
@@ -119,7 +152,9 @@ func checkPrivate(file *os.File, directory bool) error {
 	if err != nil {
 		return err
 	}
-	if owner != user {
+	if owned, err := ownedByCurrentUser(owner); err != nil {
+		return err
+	} else if !owned {
 		return errNotPrivate
 	}
 	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
@@ -128,13 +163,6 @@ func checkPrivate(file *os.File, directory bool) error {
 	}
 	dacl, _, err := descriptor.DACL()
 	if err != nil || dacl == nil { // No DACL means unrestricted access.
-		return errNotPrivate
-	}
-	control, _, err := descriptor.Control()
-	if err != nil {
-		return err
-	}
-	if directory && control&windows.SE_DACL_PROTECTED == 0 {
 		return errNotPrivate
 	}
 	trusted := []string{user, systemSID, administratorsSID}
@@ -154,11 +182,18 @@ func checkPrivate(file *os.File, directory bool) error {
 			return errNotPrivate
 		}
 	}
+	control, _, err := descriptor.Control()
+	if err != nil {
+		return err
+	}
+	if directory && control&windows.SE_DACL_PROTECTED == 0 {
+		return errNotProtected
+	}
 	return nil
 }
 
-// privateDir creates path as an owner-only directory, or verifies the one that is there.
-func privateDir(path string) error {
+// createPrivateDir creates path as an owner-only directory unless something is already there.
+func createPrivateDir(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -177,12 +212,53 @@ func privateDir(path string) error {
 	if err := windows.CreateDirectory(name, attributes); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return err
 	}
-	dir, err := openPath(path, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, shareAll, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, nil)
+	return nil
+}
+
+// privateDir creates path as an owner-only directory, or verifies the one that is there. One that
+// only this user can already use, but that inherits its permissions, is made owner-only in place.
+func privateDir(path string) error {
+	if err := createPrivateDir(path); err != nil {
+		return err
+	}
+	check := func(access uint32, secure bool) error {
+		dir, err := openPath(path, access|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, shareAll, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, nil)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		err = checkPrivate(dir, true)
+		if !secure || !errors.Is(err, errNotProtected) {
+			return err
+		}
+		// This handle was just checked, so what is changed is what was found private.
+		if err := protectDirectory(windows.Handle(dir.Fd())); err != nil {
+			return err
+		}
+		return checkPrivate(dir, true)
+	}
+	if err := check(0, false); !errors.Is(err, errNotProtected) {
+		return err
+	}
+	return check(windows.WRITE_DAC|windows.WRITE_OWNER, true)
+}
+
+func protectDirectory(handle windows.Handle) error {
+	descriptor, err := ownerOnlyDescriptor(true)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
-	return checkPrivate(dir, true)
+	owner, _, err := descriptor.Owner()
+	if err != nil {
+		return err
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		owner, nil, dacl, nil)
 }
 
 func readPipeKey(file *os.File) (string, error) {

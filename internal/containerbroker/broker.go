@@ -479,9 +479,7 @@ func (b *Broker) Serve(ctx context.Context) error {
 	defer restricted.Wait()
 	defer cancel()
 	if b.RestrictedSocket != "" {
-		// The first attempt finishes before any control reply reports whether it worked.
-		first, err := b.listenRestricted()
-		restricted.Go(func() { b.serveRestrictedEndpoint(ctx, first, err) })
+		b.startRestrictedEndpoint(ctx, &restricted)
 	}
 	return acceptUntilDone(ctx, ln, b.handleControlConn)
 }

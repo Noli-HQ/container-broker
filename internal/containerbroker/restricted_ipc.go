@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -132,6 +133,14 @@ func (b *Broker) listenRestricted() (net.Listener, error) {
 		}
 	}
 	return listenRestrictedSocket(b.RestrictedSocket)
+}
+
+// startRestrictedEndpoint makes the first listen attempt and records its result before it returns, so
+// even the first control reply reports restricted_mesh correctly.
+func (b *Broker) startRestrictedEndpoint(ctx context.Context, running *sync.WaitGroup) {
+	ln, err := b.listenRestricted()
+	b.restrictedUp.Store(err == nil)
+	running.Go(func() { b.serveRestrictedEndpoint(ctx, ln, err) })
 }
 
 // serveRestrictedEndpoint keeps the Mesh-facing endpoint up until ctx ends, starting from the result

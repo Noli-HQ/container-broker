@@ -70,14 +70,11 @@ func verifyPipeOwner(conn net.Conn) error {
 	if err != nil {
 		return err
 	}
-	user, err := currentUserSID()
-	if err != nil {
-		return err
+	owned, err := ownedByCurrentUser(owner)
+	if err == nil && !owned {
+		err = errors.New("endpoint is served by another user")
 	}
-	if owner != user {
-		return errors.New("endpoint is served by another user")
-	}
-	return nil
+	return err
 }
 
 // dialVerified needs nothing more here: dialUnixSocket verifies every pipe's owner.
@@ -125,12 +122,13 @@ func listenOwnerOnlyPipe(name string) (net.Listener, error) {
 }
 
 // listenOwnerOnlySocket takes over the path unconditionally: a restarted broker must get its control
-// endpoint even while its predecessor is still stopping.
+// endpoint even while its predecessor is still stopping. A directory it creates is owner-only, because
+// the restricted endpoint may share it.
 func listenOwnerOnlySocket(socketPath string) (net.Listener, error) {
 	if strings.HasPrefix(socketPath, `\\.\pipe\`) {
 		return listenOwnerOnlyPipe(socketPath)
 	}
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+	if err := createPrivateDir(filepath.Dir(socketPath)); err != nil {
 		return nil, err
 	}
 	key := newPipeKey()

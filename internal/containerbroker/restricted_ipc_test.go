@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -637,6 +638,28 @@ func serveWithBrokenRestricted(t *testing.T, b *Broker) func() map[string]bool {
 	}
 	t.Fatal("the control socket must come up without the restricted one")
 	return nil
+}
+
+// A control request can be waiting the moment Serve starts accepting, so the capability must be right
+// as soon as startup returns rather than once the endpoint's goroutine runs.
+func TestRestrictedCapabilityIsKnownAtStartup(t *testing.T) {
+	for _, usable := range []bool{true, false} {
+		b := newTestBroker()
+		dir := shortSocketTempDir(t, "noli-rst-*")
+		_ = os.Chmod(dir, 0o700)
+		b.RestrictedSocket = filepath.Join(dir, "mesh.sock")
+		if !usable {
+			b.ControlSocket = b.RestrictedSocket
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		var running sync.WaitGroup
+		b.startRestrictedEndpoint(ctx, &running)
+		if got := b.capabilities(nil)["restricted_mesh"]; got != usable {
+			t.Errorf("restricted_mesh is %v with a usable endpoint: %v", got, usable)
+		}
+		cancel()
+		running.Wait()
+	}
 }
 
 func TestRestrictedEndpointFailureLeavesTheBrokerRunning(t *testing.T) {

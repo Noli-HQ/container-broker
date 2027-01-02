@@ -477,3 +477,53 @@ func TestModelAuthorizationEndsWithItsContext(t *testing.T) {
 		t.Fatalf("err=%v after %v", err, time.Since(started))
 	}
 }
+
+// yamuxLikeConn records writes and, like a yamux stream with window left, lets them through after an
+// expired deadline. Expiring it pauses the caller, which holds open the gap inside a revocation.
+type yamuxLikeConn struct {
+	net.Conn
+	written atomic.Int64
+}
+
+func (c *yamuxLikeConn) Write(p []byte) (int, error) {
+	c.written.Add(int64(len(p)))
+	return len(p), nil
+}
+
+func (c *yamuxLikeConn) SetDeadline(at time.Time) error {
+	err := c.Conn.SetReadDeadline(at)
+	if at.Before(time.Now()) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	return err
+}
+
+func TestModelRevokeNeverAnswersTheClient(t *testing.T) {
+	for name, body := range map[string]string{"request sent": "{}", "request still uploading": "{"} {
+		t.Run(name, func(t *testing.T) {
+			reached := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				close(reached)
+				_, _ = io.ReadAll(r.Body)
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+			gp := modelGateway(allowLoopback(server, "/v1/chat/completions"))
+			client, side := net.Pipe()
+			defer client.Close()
+			conn := &yamuxLikeConn{Conn: side}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				gp.HandleConn(context.Background(), conn)
+			}()
+			_, _ = io.WriteString(client, "POST /model-server/acct/v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n"+body)
+			within(t, "upstream request", reached)
+			gp.RevokeModel("")
+			within(t, "the request to end", done)
+			if n := conn.written.Load(); n != 0 {
+				t.Fatalf("a revoked request was answered with %d bytes", n)
+			}
+		})
+	}
+}
