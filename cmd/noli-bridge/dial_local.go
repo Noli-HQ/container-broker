@@ -22,6 +22,7 @@ func handleDialLocalStream(
 	sess *yamux.Session,
 	st *yamux.Stream,
 	targetPort int,
+	framed bool,
 	reservedPorts map[int]struct{},
 ) {
 	if targetPort < 1 || targetPort > 65535 {
@@ -71,6 +72,10 @@ func handleDialLocalStream(
 		}()
 	}
 
+	if framed {
+		containerbridge.BridgeFramed(context.Background(), st, localConn)
+		return
+	}
 	spliceBidirectional(localConn, st)
 }
 

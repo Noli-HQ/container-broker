@@ -31,9 +31,10 @@ Host (macOS / Linux / Windows)                       Container (--network=none, 
 - **`cmd/noli-bridge`** (static Linux binary for `linux/amd64` and `linux/arm64`, mounted read-only inside containers at `/noli/bin/noli-bridge`):
   - `noli-bridge init [--grace 4.5s]` — Minimal PID 1 zombie reaper. On `SIGTERM`/`SIGINT`, broadcasts `SIGTERM` across the container PID namespace (`kill(-1, SIGTERM)`), polls `/proc` until all other processes exit (allowing `docker exec` harnesses to flush cleanly) up to `--grace`, then escalates to `SIGKILL`.
   - `noli-bridge agent --lane <control|bulk> --port <port>` — Disposable `yamux` server spawned over non-TTY hijacked `docker exec` under a dedicated bridge UID (e.g. `65532:<gid>`). Ignores `SIGTERM` during container stop so in-flight harness flushes finish before the broker tears down the lane.
-  - `noli-bridge run -- <cmd...>` — Wraps a container harness inside its own process group (`Setpgid: true`) and speaks the 5-byte binary frame protocol (`stdin`, `stdout`, `stderr`, `signal`, `exit`, `eof`) with bounded stdin queueing, post-exit pipe draining, and a pre/post-exit write-wedge watchdog.
+  - On the bulk lane the agent also serves `dial_local` and, for container-to-container (C2C) connections, `c2c_listen` / `c2c_close`: an ephemeral `127.0.0.1:0` listener whose connections return to the broker as framed streams.
+  - `noli-bridge run [--tty] [--flow-control] -- <cmd...>` — Wraps a container harness inside its own process group (`Setpgid: true`) and speaks the 5-byte binary frame protocol (`stdin`, `stdout`, `stderr`, `signal`, `exit`, `eof`) with bounded stdin queueing, post-exit pipe draining, and a pre/post-exit write-wedge watchdog.
 - **`cmd/noli-container-broker`** (host binary for `darwin`, `linux`, and `windows` on `arm64` and `amd64`):
-  - `noli-container-broker serve --control <sock> [--ingress <sock>] [--docker <endpoint>]` — Long-lived host daemon communicating over an owner-only Unix domain socket (or protected-DACL Windows named pipe). Manages per-container ephemeral CAs, dual-lane `yamux` sessions, scoped-TLS vendor gateways, SNI/IP-pinned egress proxying, and framed `exec_stdio` bridging directly against the local Docker Engine endpoint.
+  - `noli-container-broker serve --control <sock> [--ingress <sock>] [--restricted-socket <sock>] [--docker <endpoint>]` — Long-lived host daemon communicating over an owner-only Unix domain socket (or protected-DACL Windows named pipe). Manages per-container ephemeral CAs, dual-lane `yamux` sessions, scoped-TLS vendor gateways, SNI/IP-pinned egress proxying, and framed `exec_stdio` bridging directly against the local Docker Engine endpoint.
   - `noli-container-broker exec-stdio --control <sock> --thread <id> [--user uid:gid] [--workdir /workspace] [--env K=V]... [--max-stdout-bytes N] -- <cmd...>` — Thin host child stub giving Noli adapters a native child PID, standard pipes, signal forwarding, and exit codes.
 - **`internal/containerbridge`** — Wire protocol constants/framing, Docker multiplexed exec demuxer, ephemeral per-container ECDSA P-256 CA, TLS ClientHello SNI parser, post-DNS IP-pinned dialer, and Linux `PR_SET_DUMPABLE` helper.
 - **`internal/containerbroker`** — Host broker control RPC server, Docker Engine HTTP/hijack client, dual-lane session manager with idle-zero active-only heartbeats, live-revocable `EgressPolicy`, and `EgressProxy`.
@@ -45,10 +46,26 @@ Host (macOS / Linux / Windows)                       Container (--network=none, 
 3. **SNI-to-CONNECT & post-DNS IP pinning:** Generic `CONNECT` tunnels parse the TLS ClientHello SNI before dialing upstream and reject missing, malformed, or mismatched SNI (defeating shared-CDN smuggling). All outbound dials validate resolved destination IPs inside `net.Dialer.Control` right before `connect(2)`, blocking loopback, RFC1918, CGNAT/Tailscale (`100.64.0.0/10`), link-local/metadata (`169.254.0.0/16`, `fe80::/10`), IPv4-mapped IPv6, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), multicast, reserved ranges, and local host interface addresses (defeating DNS rebinding).
 4. **Same-container isolation & port-squat detection:** `noli-bridge` clears `PR_SET_DUMPABLE` on Linux, runs its transport carrier under a distinct UID from harness processes, and binds `127.0.0.1` with `SO_REUSEADDR` only (never `SO_REUSEPORT`). An `EADDRINUSE` during attach is reported as `port_squat` so the broker fails closed and taints the container.
 5. **Host-stamped MCP identity:** The host broker prepends an `IngressPreface` (`version`, `thread_id`, `generation`, `confinement: "container"`, `channel`) to every connection on the owner-only `ContainerIngress` socket, so container processes cannot forge thread identity or confinement level.
-6. **Minimal dependency surface:**
+6. **Model servers are the only loopback exception:** `127.0.0.1:18082/model-server/<serverId>/v1/...` is authorized by Node on every request. A local server is reached through `NewModelServerDialer`, which accepts one literal loopback IP and port, resolves no names and follows no redirects. The general egress dialers still block loopback and private addresses. `model_revoke` ends requests already in progress, including one still waiting for authorization.
+7. **Mesh sees three operations:** `--restricted-socket` serves only `capabilities`, `dial_local`, `exec_stdio` and `sftp_stdio` on its own owner-only endpoint, which must sit in a `0700` directory and accepts only this user's processes. If it cannot start, the broker keeps running and reports `restricted_mesh: false`. It never shares a dispatcher with the Node control socket. Execs run as the attached container's harness user in `/workspace` with a broker-pinned environment; Node may add per-thread `GIT_CONFIG_*` settings through `restricted_env` on `attach` and `update_policy`, and Mesh can neither send nor override them.
+8. **Generation-bound C2C:** a `c2c_bind` grant names exact source and target generations. Unbinding, detaching either container or shutting down closes the listener and resets its live connections. C2C and Mesh callers can never reach ports `4096` or `18080`–`18082`; Node's own control socket can still dial `4096`.
+9. **Minimal dependency surface:**
    - macOS (`darwin/*`) `noli-container-broker`: Go stdlib + `github.com/hashicorp/yamux`.
    - Linux (`linux/*`) `noli-bridge` and `noli-container-broker`: Go stdlib + `github.com/hashicorp/yamux` + `golang.org/x/sys/unix` (`PR_SET_DUMPABLE`).
    - Windows (`windows/*`) `noli-container-broker`: Go stdlib + `github.com/hashicorp/yamux` + `github.com/tailscale/go-winio` + `golang.org/x/sys/windows` (owner-only named pipes).
+
+## C2C and Mesh Wire Notes
+
+- Framed streams use the 5-byte exec header: `Data` (1, 1–32768 bytes) and `EOF` (6, empty). A transport that closes before both `EOF` records is an abort, and the application's TCP connection is reset.
+- `c2c_bind` with `mode: "local"` takes `target_thread_id`, `target_generation` and `target_port`; `mode: "mesh"` takes `mesh_c2c_endpoint` (Mesh's `<control>.c2c`) and needs a 64-character lowercase hex `grant_id`. It replies with `listen_port`. Repeating an identical bind returns the same port.
+- C2C listeners live in the source bridge's bulk lane. If that lane drops, its grants are withdrawn and Node must bind again, which may return a different port. `c2c_watch` streams a container's bindings and `bulk_epoch`, which rises whenever its lane is replaced; `c2c_list` and `status` report the same once.
+- `c2c_unbind` ends the grant's authority at once. `drain_timeout` means a stalled lane has not yet confirmed that its connections closed.
+- Control `dial_local` checks `generation` when it is given.
+- `attach` reports `c2c` and `restricted_mesh` from what the attached bridge supports, so a container created by an older release refuses these features instead of misbehaving.
+
+## Engines
+
+`--docker` accepts any local Docker-compatible endpoint, including rootless Podman (`unix:///run/user/<uid>/podman/podman.sock`) and Podman Machine sockets.
 
 ## Development
 

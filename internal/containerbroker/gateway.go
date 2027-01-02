@@ -13,8 +13,8 @@ import (
 )
 
 // GatewayProxy serves container 127.0.0.1:18082 over StreamKindGateway on LaneBulk.
-// In M2 it strictly handles one HTTP/1.1 request per connection (Connection: close) and routes
-// only /git/<host>/... (Model-Server routing is deferred to M3).
+// It strictly handles one HTTP/1.1 request per connection (Connection: close) and routes only
+// /git/<host>/... and /model-server/<serverId>/v1/....
 type GatewayProxy struct {
 	ThreadID            string
 	Generation          int64
@@ -23,6 +23,7 @@ type GatewayProxy struct {
 	PrivateDialer       *net.Dialer
 	AuthorizeGit        func(ctx context.Context, req GitAuthRequest) (GitAuthResponse, error)
 	ReportGitPushResult func(ctx context.Context, req GitPushResultRequest) error
+	AuthorizeModel      func(ctx context.Context, req ModelAuthRequest) (ModelAuthResponse, error)
 	OnBlockedHost       func(host string, port int, reason string)
 
 	// Test hook to override upstream transport (e.g. httptest.NewTLSServer's client transport).
@@ -34,6 +35,8 @@ type GatewayProxy struct {
 	publicClient  *http.Client
 	privateOnce   sync.Once
 	privateClient *http.Client
+
+	models modelRequests
 }
 
 func (gp *GatewayProxy) clientForUpstream(allowPrivate bool) *http.Client {
@@ -125,6 +128,10 @@ func (gp *GatewayProxy) HandleConn(ctx context.Context, client net.Conn) {
 
 	if strings.HasPrefix(req.RequestURI, "/git/") {
 		gp.handleGitRequest(ctx, client, req)
+		return
+	}
+	if strings.HasPrefix(req.RequestURI, modelRoutePrefix) {
+		gp.handleModelRequest(ctx, client, br, req)
 		return
 	}
 

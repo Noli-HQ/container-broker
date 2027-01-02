@@ -155,7 +155,7 @@ func TestAttachHandshakeVersionAndPortVerification(t *testing.T) {
 		Op:          "attach",
 		ThreadID:    "t-ver",
 		ContainerID: "cid-ver",
-		Generation:  1,
+		Generation:  new(int64(1)),
 		HarnessUser: "1000:1000",
 	})
 	if resp.OK || !resp.Tainted || resp.TaintReason != "version_mismatch" || resp.ErrorCode != "version_mismatch" {
@@ -192,7 +192,7 @@ func TestAttachHandshakeVersionAndPortVerification(t *testing.T) {
 		Op:          "attach",
 		ThreadID:    "t-port",
 		ContainerID: "cid-port",
-		Generation:  1,
+		Generation:  new(int64(1)),
 		HarnessUser: "1000:1000",
 	})
 	if resp2.OK || !resp2.Tainted || resp2.ErrorCode != "port_mismatch" || resp2.TaintReason != "bridge_error" {
@@ -226,7 +226,7 @@ func TestAttachHandshakeVersionAndPortVerification(t *testing.T) {
 		Op:          "attach",
 		ThreadID:    "t-squat",
 		ContainerID: "cid-squat",
-		Generation:  1,
+		Generation:  new(int64(1)),
 		HarnessUser: "1000:1000",
 	})
 	if resp3.OK || !resp3.Tainted || resp3.TaintReason != "port_squat" {
@@ -259,7 +259,7 @@ func TestStrictNumericHarnessUserAndExecStdioTTYAndAbortOnlyInspect(t *testing.T
 			Op:          "attach",
 			ThreadID:    "t-hu",
 			ContainerID: "cid",
-			Generation:  1,
+			Generation:  new(int64(1)),
 			HarnessUser: bad,
 		})
 		if r.OK || r.ErrorCode != "invalid_harness_user" {
@@ -1541,12 +1541,13 @@ func TestBulkRecoverySingleFlightConcurrentAttachAndActiveExecSurvived(t *testin
 		Op:          "attach",
 		ThreadID:    "t-rec",
 		ContainerID: "cid-rec",
-		Generation:  1,
+		Generation:  new(int64(1)),
 		HarnessUser: "1000:1000",
 	})
 	if !att.OK {
 		t.Fatalf("initial attach failed: %+v", att)
 	}
+	firstEpoch := broker.listStates()[0].BulkEpoch
 
 	// 2. Launch an active running exec_stdio harness.
 	e1, e2 := net.Pipe()
@@ -1586,7 +1587,7 @@ func TestBulkRecoverySingleFlightConcurrentAttachAndActiveExecSurvived(t *testin
 			Op:          "attach",
 			ThreadID:    "t-rec",
 			ContainerID: "cid-rec",
-			Generation:  1,
+			Generation:  new(int64(1)),
 			HarnessUser: "1000:1000",
 		})
 	}()
@@ -1600,6 +1601,10 @@ func TestBulkRecoverySingleFlightConcurrentAttachAndActiveExecSurvived(t *testin
 	if bulkAttempts.Load() != 2 {
 		t.Fatalf("expected single-flight bulk recovery (exact 2 total bulk attempts), got %d", bulkAttempts.Load())
 	}
+	if states := broker.listStates(); len(states) != 1 || states[0].BulkEpoch <= firstEpoch {
+		t.Fatalf("a recovered bulk lane must have a newer epoch than %d: %+v", firstEpoch, states)
+	}
+
 	if activeExecClosed.Load() {
 		t.Fatal("active exec_stdio harness was killed during bulk drop + concurrent attach!")
 	}
@@ -1913,7 +1918,7 @@ func TestBulkRecoveryPortMismatchTaintsAndDetaches(t *testing.T) {
 		Op:          "attach",
 		ThreadID:    "t-pm",
 		ContainerID: "cid-pm",
-		Generation:  1,
+		Generation:  new(int64(1)),
 		HarnessUser: "1000:1000",
 	})
 	if !resp.OK {
@@ -1936,7 +1941,7 @@ func TestBulkRecoveryPortMismatchTaintsAndDetaches(t *testing.T) {
 		Op:          "attach",
 		ThreadID:    "t-pm",
 		ContainerID: "cid-pm",
-		Generation:  1,
+		Generation:  new(int64(1)),
 		HarnessUser: "1000:1000",
 	})
 	if reResp.OK || reResp.ErrorCode != "port_mismatch" || !reResp.Tainted {

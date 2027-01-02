@@ -1693,6 +1693,7 @@ func callIngressAuth[Req any, Resp any](
 		deadline = d
 	}
 	_ = conn.SetDeadline(deadline)
+	defer context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })()
 
 	preface := containerbridge.IngressPreface{
 		Version:     containerbridge.IngressProtocolVersion,

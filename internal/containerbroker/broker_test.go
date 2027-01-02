@@ -536,7 +536,7 @@ func TestHandleAttachIdempotentReusesHealthySession(t *testing.T) {
 		Op:           "attach",
 		ThreadID:     "thread-idem",
 		ContainerID:  "cid-idem",
-		Generation:   3,
+		Generation:   new(int64(3)),
 		HarnessUser:  "1000:1000",
 		AllowedHosts: []string{"new.example"},
 		GatewayHosts: []string{"api.anthropic.com"},
@@ -648,7 +648,7 @@ func TestEgressProxyHardening(t *testing.T) {
 
 func TestDetachActivePreservesPreparedCA(t *testing.T) {
 	b := NewBroker("test", "/tmp/unused.sock", "", "/var/run/docker.sock")
-	resp := b.handlePrepareCA(ControlRequest{ThreadID: "t-ca", Generation: 3})
+	resp := b.handlePrepareCA(ControlRequest{ThreadID: "t-ca", Generation: new(int64(3))})
 	if !resp.OK || resp.CAPem == "" {
 		t.Fatalf("prepare_ca failed: %+v", resp)
 	}

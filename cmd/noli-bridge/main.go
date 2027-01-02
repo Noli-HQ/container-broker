@@ -22,7 +22,10 @@ import (
 var version = "dev"
 
 func bridgeCapabilities() []string {
-	return []string{"fs_serve", "pty_inband", "gateway_git", "dial_local", "wss_upgrade"}
+	return []string{
+		"fs_serve", "pty_inband", "gateway_git", "dial_local", "wss_upgrade",
+		containerbridge.CapDialLocalFramed, containerbridge.CapC2C, containerbridge.CapExecFlowControl,
+	}
 }
 
 func main() {
@@ -53,6 +56,7 @@ func main() {
 		tty := fs.Bool("tty", false, "allocate an in-process Linux /dev/ptmx PTY for interactive terminal sessions")
 		cols := fs.Int("cols", 80, "initial PTY columns")
 		rows := fs.Int("rows", 24, "initial PTY rows")
+		flow := fs.Bool("flow-control", false, "acknowledge consumed stdin and tolerate a client that pauses reading output")
 		if err := fs.Parse(os.Args[2:]); err != nil {
 			os.Exit(2)
 		}
@@ -63,9 +67,9 @@ func main() {
 				fmt.Fprintf(os.Stderr, "noli-bridge run: %v\n", err)
 				os.Exit(2)
 			}
-			os.Exit(runFramedExec(cmdArgs, true, c, r))
+			os.Exit(runFramedExec(cmdArgs, true, c, r, *flow))
 		}
-		os.Exit(runFramedExec(cmdArgs, false, 0, 0))
+		os.Exit(runFramedExec(cmdArgs, false, 0, 0, *flow))
 	default:
 		usage()
 		os.Exit(2)
@@ -232,7 +236,7 @@ func runAgentIO(lane containerbridge.Lane, port int, in io.Reader, out io.Writer
 				}); err != nil {
 					return
 				}
-				splicePair(c, st)
+				splicePair(c, st, kind == containerbridge.StreamKindGateway)
 			}(conn)
 		}
 	}
@@ -242,7 +246,10 @@ func runAgentIO(lane containerbridge.Lane, port int, in io.Reader, out io.Writer
 		return 0
 	}
 
-	// LaneBulk: serve 18080 (egress), 18082 (gateway), and Broker->Container dial_local streams concurrently.
+	// LaneBulk: serve 18080 (egress), 18082 (gateway), and Broker->Container dial_local / c2c_listen /
+	// c2c_close streams concurrently.
+	listeners := newC2CListeners(func() (net.Conn, error) { return sess.OpenStream() })
+	defer listeners.closeAll()
 	reservedPorts := map[int]struct{}{
 		containerbridge.DefaultEgressPort:  {},
 		containerbridge.DefaultMcpPort:     {},
@@ -263,19 +270,20 @@ func runAgentIO(lane containerbridge.Lane, port int, in io.Reader, out io.Writer
 	}()
 	go func() {
 		defer wg.Done()
-		var dialActive atomic.Int64
+		var inbound, dialActive atomic.Int64
 		for {
 			st, err := sess.AcceptStream()
 			if err != nil {
 				return
 			}
-			if dialActive.Add(1) > containerbridge.MaxDialLocalStreams {
-				dialActive.Add(-1)
+			// Room beyond the dial_local cap keeps c2c_close working while every dial slot is busy.
+			if inbound.Add(1) > 2*containerbridge.MaxDialLocalStreams {
+				inbound.Add(-1)
 				_ = st.Close()
 				continue
 			}
 			go func(stream *yamux.Stream) {
-				defer dialActive.Add(-1)
+				defer inbound.Add(-1)
 				defer stream.Close()
 				_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
 				hdr, err := containerbridge.ReadStreamHeader(stream)
@@ -283,10 +291,21 @@ func runAgentIO(lane containerbridge.Lane, port int, in io.Reader, out io.Writer
 					return
 				}
 				_ = stream.SetReadDeadline(time.Time{})
-				if hdr.Kind != containerbridge.StreamKindDialLocal {
-					return
+				switch hdr.Kind {
+				case containerbridge.StreamKindDialLocal:
+					defer dialActive.Add(-1)
+					if dialActive.Add(1) > containerbridge.MaxDialLocalStreams {
+						return
+					}
+					handleDialLocalStream(sess, stream, hdr.TargetPort, hdr.Framed, reservedPorts)
+				case containerbridge.StreamKindC2CListen:
+					result := listeners.listen(hdr.ListenerID)
+					if containerbridge.WriteJSONLine(stream, result) != nil && result.OK {
+						listeners.close(hdr.ListenerID)
+					}
+				case containerbridge.StreamKindC2CClose:
+					_ = containerbridge.WriteJSONLine(stream, listeners.close(hdr.ListenerID))
 				}
-				handleDialLocalStream(sess, stream, hdr.TargetPort, reservedPorts)
 			}(st)
 		}
 	}()
@@ -305,12 +324,17 @@ const (
 	// OS pipes are FIFO (64 KiB on Linux/macOS); draining up to 256 KiB per stream after cmd.Wait()
 	// captures every byte the direct child could have buffered while bounding noisy surviving grandchildren.
 	defaultMaxPostExitDrainBytes = 256 * 1024
+	stdinAckBatchBytes           = 256 * 1024
 )
 
 // runFramedExec wraps a container harness command (non-TTY process group or --tty Linux /dev/ptmx session)
 // and speaks the 5-byte binary frame protocol over stdin/stdout so signals, resize, stderr, EOF, and exit codes
 // never depend on Docker half-close, Docker TTY mode, or host-vs-container PID namespaces.
-func runFramedExec(args []string, tty bool, cols, rows uint16) int {
+//
+// With flow set, the bridge acknowledges consumed stdin so the broker can hold back a slow command's
+// input instead of overflowing, and holds back output the client has not accepted, so a paused client
+// is never mistaken for a wedged transport.
+func runFramedExec(args []string, tty bool, cols, rows uint16, flow bool) int {
 	if err := containerbridge.SetNonDumpable(); err != nil {
 		fmt.Fprintf(os.Stderr, "noli-bridge run: SetNonDumpable failed: %v\n", err)
 		return 126
@@ -320,6 +344,7 @@ func runFramedExec(args []string, tty bool, cols, rows uint16) int {
 		tty,
 		cols,
 		rows,
+		flow,
 		os.Stdin,
 		os.Stdout,
 		defaultMaxQueuedStdinBytes,
@@ -343,6 +368,7 @@ func runFramedExecIO(
 		false,
 		0,
 		0,
+		false,
 		frameIn,
 		frameOut,
 		maxQueuedStdinBytes,
@@ -356,6 +382,7 @@ func runFramedExecIOOpts(
 	args []string,
 	tty bool,
 	cols, rows uint16,
+	flow bool,
 	frameIn io.Reader,
 	frameOut io.Writer,
 	maxQueuedStdinBytes int,
@@ -493,6 +520,8 @@ func runFramedExecIOOpts(
 		_ = stderrW.Close()
 	}
 
+	credit := newOutputCredit(flow)
+	defer credit.close()
 	childPID := cmd.Process.Pid
 	doneCh := make(chan struct{})
 	drainDone := make(chan struct{})
@@ -600,6 +629,8 @@ func runFramedExecIOOpts(
 		if !tty {
 			defer stdinWriter.Close()
 		}
+		unacked := 0
+		discard := false
 		for {
 			stdinMu.Lock()
 			for len(stdinQueue) == 0 && !stdinClosed {
@@ -613,10 +644,26 @@ func runFramedExecIOOpts(
 			stdinQueue[0] = nil
 			stdinQueue = stdinQueue[1:]
 			stdinQueuedBytes -= len(chunk)
+			drained := len(stdinQueue) == 0
 			stdinMu.Unlock()
 
-			if _, err := stdinWriter.Write(chunk); err != nil {
-				return
+			if !discard {
+				if _, err := stdinWriter.Write(chunk); err != nil {
+					if !flow {
+						return
+					}
+					// The command closed its stdin but may still run: keep acknowledging, so the
+					// client's remaining input drains instead of stalling its connection.
+					discard = true
+				}
+			}
+			if unacked += len(chunk); flow && (drained || unacked >= stdinAckBatchBytes) {
+				var ack [4]byte
+				binary.BigEndian.PutUint32(ack[:], uint32(unacked))
+				if writeFrame(containerbridge.ExecFrameStdinAck, ack[:]) != nil {
+					return
+				}
+				unacked = 0
 			}
 		}
 	}()
@@ -627,6 +674,7 @@ func runFramedExecIOOpts(
 		for {
 			kind, payload, err := containerbridge.ReadExecFrame(br)
 			if err != nil {
+				credit.close()
 				closeStdinQueue()
 				select {
 				case <-doneCh:
@@ -684,6 +732,10 @@ func runFramedExecIOOpts(
 				}
 			case containerbridge.ExecFrameEOF:
 				closeStdinQueue()
+			case containerbridge.ExecFrameOutputAck:
+				if len(payload) == 4 {
+					credit.release(int(binary.BigEndian.Uint32(payload)))
+				}
 			case containerbridge.ExecFrameSignal:
 				sendSignal(string(payload))
 			case containerbridge.ExecFrameResize:
@@ -713,6 +765,7 @@ func runFramedExecIOOpts(
 				if exited {
 					postExitBytes += n
 				}
+				credit.acquire(n)
 				if werr := writeFrame(kind, buf[:n]); werr != nil {
 					return
 				}
@@ -767,7 +820,7 @@ func runFramedExecIOOpts(
 				if transportWedged.Load() {
 					break drainLoop
 				}
-				if inWriteCount.Load() > 0 {
+				if inWriteCount.Load() > 0 || credit.waiting() {
 					continue
 				}
 				readWaitTotal += delta
@@ -823,7 +876,10 @@ func runFramedExecIOOpts(
 // splicePair bridges a container loopback TCP connection (`tcpConn`) with a yamux stream (`stream`).
 // Client-side TCP half-close before any response (e.g. `nc`) waits for the host response, while a
 // client error or post-response keep-alive close promptly closes `stream` so streams never leak.
-func splicePair(tcpConn net.Conn, stream *yamux.Stream) {
+//
+// forwardEOF sends the client's EOF to the host straight away. The gateway needs it: an aborted
+// inference request is otherwise invisible until the model produces its first byte.
+func splicePair(tcpConn net.Conn, stream *yamux.Stream, forwardEOF bool) {
 	var hostReplied atomic.Bool
 	c2sDone := make(chan struct{})
 	s2cDone := make(chan struct{})
@@ -831,7 +887,7 @@ func splicePair(tcpConn net.Conn, stream *yamux.Stream) {
 	go func() {
 		defer close(c2sDone)
 		_, err := io.Copy(stream, tcpConn)
-		if err != nil {
+		if err != nil || forwardEOF {
 			_ = stream.Close()
 			return
 		}

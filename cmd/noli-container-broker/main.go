@@ -63,7 +63,8 @@ func runServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	controlSock := fs.String("control", "", "owner-only Unix socket (or Windows named pipe) for broker control RPCs")
 	ingressSock := fs.String("ingress", "", "owner-only Unix socket for Node ContainerIngress")
-	dockerEndpoint := fs.String("docker", "/var/run/docker.sock", "local Docker Engine endpoint")
+	restrictedSock := fs.String("restricted-socket", "", "optional owner-only Unix socket (or Windows key file) for the restricted Mesh-facing endpoint")
+	dockerEndpoint := fs.String("docker", "/var/run/docker.sock", "local Docker-compatible engine endpoint (Docker or rootless Podman)")
 	_ = fs.Parse(args)
 
 	if *controlSock == "" {
@@ -71,6 +72,7 @@ func runServe(args []string) int {
 		return 2
 	}
 
+	restrictUmask()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
@@ -85,6 +87,7 @@ func runServe(args []string) int {
 	}
 
 	broker := containerbroker.NewBroker(version, *controlSock, *ingressSock, *dockerEndpoint)
+	broker.RestrictedSocket = *restrictedSock
 	if err := broker.Serve(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "noli-container-broker serve: %v\n", err)
 		return 1
