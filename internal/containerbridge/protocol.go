@@ -13,15 +13,43 @@ import (
 )
 
 const (
-	ProtocolVersion      = 1
-	MinProtocolVersion   = 1
-	MaxProtocolVersion   = 1
-	DefaultEgressPort    = 18080
-	DefaultMcpPort       = 18081
+	// BridgeProtocolVersion is the broker <-> in-container noli-bridge wire protocol version.
+	BridgeProtocolVersion = 2
+	// ProtocolVersion mirrors BridgeProtocolVersion as a literal for scripts/release/build.py:383.
+	// A unit test asserts ProtocolVersion == BridgeProtocolVersion.
+	ProtocolVersion    = 2
+	MinProtocolVersion = 2
+	MaxProtocolVersion = 2
+
+	// IngressProtocolVersion is the broker <-> Node ContainerIngress preface and /authorize-* version.
+	// Held at 1 in M2 to preserve ContainerIngress.ts Schema.Literal(1) compatibility.
+	IngressProtocolVersion = 1
+
+	// ControlAPIVersion is reported in broker ping/status/attach responses for broker <-> Node diagnostics.
+	ControlAPIVersion = 2
+
+	DefaultEgressPort  = 18080
+	DefaultMcpPort     = 18081
+	DefaultGatewayPort = 18082
+
 	MaxHelloLineBytes    = 8 * 1024
 	MaxStreamHeaderBytes = 16 * 1024
 	MaxConcurrentStreams = 256
 	StreamWindowBytes    = 256 * 1024
+
+	// Independent per-lane / per-kind admission caps (true lane isolation).
+	MaxControlStreams     = 64
+	MaxBulkInboundStreams = 192
+	MaxEgressStreams      = 128
+	MaxGatewayStreams     = 64
+	MaxDialLocalStreams   = 64
+	MaxFSStreams          = 32
+	MaxFSTailStreams      = 8
+
+	MinPTYCols = 1
+	MaxPTYCols = 1000
+	MinPTYRows = 1
+	MaxPTYRows = 500
 )
 
 type Lane string
@@ -29,23 +57,37 @@ type Lane string
 const (
 	LaneControl Lane = "control"
 	LaneBulk    Lane = "bulk"
+	LaneFS      Lane = "fs"
 )
 
 type StreamKind string
 
 const (
-	StreamKindEgress StreamKind = "egress"
-	StreamKindMCP    StreamKind = "mcp"
-	StreamKindPing   StreamKind = "ping"
+	StreamKindEgress    StreamKind = "egress"
+	StreamKindMCP       StreamKind = "mcp"
+	StreamKindPing      StreamKind = "ping"
+	StreamKindGateway   StreamKind = "gateway"
+	StreamKindDialLocal StreamKind = "dial_local"
+	StreamKindFSStat    StreamKind = "fs_stat"
+	StreamKindFSReaddir StreamKind = "fs_readdir"
+	StreamKindFSRead    StreamKind = "fs_read"
+	StreamKindFSTail    StreamKind = "fs_tail"
 
-	// Binary frame types shared between `noli-container-broker exec-stdio`, broker `handleExecStdio`,
-	// and in-container `noli-bridge run`. Avoids relying on Docker/Windows half-close or host-vs-container PIDs.
+	// Binary frame types shared between `noli-container-broker exec-stdio`, Node's `openControlStream`
+	// PTY adapter, broker `handleExecStdio`, and in-container `noli-bridge run [--tty]`.
+	// Avoids relying on Docker/Windows half-close or host-vs-container PIDs.
+	//
+	// Host Node streaming handoff contract (`openControlStream` for `exec_stdio`, `fs_read`, `fs_tail`,
+	// `dial_local`): Node MUST call `socket.pause()` BEFORE removing handshake listeners and calling
+	// `socket.unshift(rest)`, handing off the paused socket so flowing-mode reads never drop binary
+	// payload bytes that arrived in the same TCP/Unix read as the JSON response header line.
 	ExecFrameStdin  byte = 1
 	ExecFrameStdout byte = 2
 	ExecFrameStderr byte = 3
 	ExecFrameSignal byte = 4
 	ExecFrameExit   byte = 5
 	ExecFrameEOF    byte = 6
+	ExecFrameResize byte = 7
 
 	MaxExecFrameBytes = 8 * 1024 * 1024
 )
@@ -56,25 +98,38 @@ type BrokerHello struct {
 	Lane            Lane   `json:"lane"`
 	Generation      int64  `json:"generation"`
 	BrokerVersion   string `json:"broker_version"`
+	GatewayPort     int    `json:"gateway_port,omitempty"`
 }
 
 // BridgeHello is returned as a single JSON line from container bridge before yamux starts.
-// If Error is non-empty (e.g. "port_squat" on EADDRINUSE), the broker closes and taints the container.
+// If Error is non-empty (e.g. "port_squat" on EADDRINUSE or "version_mismatch"), the broker closes
+// and taints the container.
 type BridgeHello struct {
-	ProtocolVersion int    `json:"protocol_version"`
-	MinVersion      int    `json:"min_version"`
-	MaxVersion      int    `json:"max_version"`
-	BridgeVersion   string `json:"bridge_version"`
-	Lane            Lane   `json:"lane"`
-	BoundPort       int    `json:"bound_port,omitempty"`
-	Error           string `json:"error,omitempty"`
-	ErrorCode       string `json:"error_code,omitempty"`
+	ProtocolVersion  int      `json:"protocol_version"`
+	MinVersion       int      `json:"min_version"`
+	MaxVersion       int      `json:"max_version"`
+	BridgeVersion    string   `json:"bridge_version"`
+	Lane             Lane     `json:"lane"`
+	BoundPort        int      `json:"bound_port,omitempty"`
+	BoundGatewayPort int      `json:"bound_gateway_port,omitempty"`
+	Capabilities     []string `json:"capabilities,omitempty"`
+	Error            string   `json:"error,omitempty"`
+	ErrorCode        string   `json:"error_code,omitempty"`
 }
 
 // StreamHeader prefixes every yamux stream (2-byte BE length + JSON).
 type StreamHeader struct {
 	Kind       StreamKind `json:"kind"`
 	TargetPort int        `json:"target_port,omitempty"`
+}
+
+// DialLocalResult is written as a single JSON line by noli-bridge on a StreamKindDialLocal stream
+// before switching to raw TCP forwarding.
+type DialLocalResult struct {
+	OK           bool   `json:"ok"`
+	ResolvedAddr string `json:"resolved_addr,omitempty"`
+	Error        string `json:"error,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
 }
 
 // IngressPreface is the host-stamped JSON line written to Node's ContainerIngress Unix socket.
@@ -206,4 +261,36 @@ func ReadExecFrame(r io.Reader) (byte, []byte, error) {
 		return 0, nil, err
 	}
 	return hdr[0], payload, nil
+}
+
+// ValidatePTYSize checks that PTY dimensions fall within safe bounds.
+func ValidatePTYSize(cols, rows int) (uint16, uint16, error) {
+	if cols < MinPTYCols || cols > MaxPTYCols {
+		return 0, 0, fmt.Errorf("pty cols %d out of range [%d, %d]", cols, MinPTYCols, MaxPTYCols)
+	}
+	if rows < MinPTYRows || rows > MaxPTYRows {
+		return 0, 0, fmt.Errorf("pty rows %d out of range [%d, %d]", rows, MinPTYRows, MaxPTYRows)
+	}
+	return uint16(cols), uint16(rows), nil
+}
+
+// WriteExecResizeFrame writes an in-band ExecFrameResize frame (4-byte BE cols||rows).
+func WriteExecResizeFrame(w io.Writer, cols, rows uint16) error {
+	if _, _, err := ValidatePTYSize(int(cols), int(rows)); err != nil {
+		return err
+	}
+	var payload [4]byte
+	binary.BigEndian.PutUint16(payload[0:2], cols)
+	binary.BigEndian.PutUint16(payload[2:4], rows)
+	return WriteExecFrame(w, ExecFrameResize, payload[:])
+}
+
+// ParseExecResizePayload validates and decodes a 4-byte ExecFrameResize payload.
+func ParseExecResizePayload(payload []byte) (uint16, uint16, error) {
+	if len(payload) != 4 {
+		return 0, 0, fmt.Errorf("invalid resize frame length %d", len(payload))
+	}
+	cols := int(binary.BigEndian.Uint16(payload[0:2]))
+	rows := int(binary.BigEndian.Uint16(payload[2:4]))
+	return ValidatePTYSize(cols, rows)
 }

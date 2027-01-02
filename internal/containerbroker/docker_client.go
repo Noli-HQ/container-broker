@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -64,7 +65,7 @@ func (c *DockerClient) ExecCreate(ctx context.Context, containerID string, cfg E
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
-		fmt.Sprintf("http://docker/%s/containers/%s/exec", dockerAPIVersion, containerID),
+		fmt.Sprintf("http://docker/%s/containers/%s/exec", dockerAPIVersion, url.PathEscape(containerID)),
 		bytes.NewReader(body),
 	)
 	if err != nil {
@@ -99,7 +100,7 @@ func (c *DockerClient) ExecStartHijack(ctx context.Context, execID string) (net.
 	payload := `{"Detach":false,"Tty":false}`
 	reqText := fmt.Sprintf(
 		"POST /%s/exec/%s/start HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: %d\r\n\r\n%s",
-		dockerAPIVersion, execID, len(payload), payload,
+		dockerAPIVersion, url.PathEscape(execID), len(payload), payload,
 	)
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -128,7 +129,7 @@ func (c *DockerClient) ExecInspect(ctx context.Context, execID string) (ExecInsp
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodGet,
-		fmt.Sprintf("http://docker/%s/exec/%s/json", dockerAPIVersion, execID),
+		fmt.Sprintf("http://docker/%s/exec/%s/json", dockerAPIVersion, url.PathEscape(execID)),
 		nil,
 	)
 	if err != nil {

@@ -26,12 +26,18 @@ import (
 )
 
 func TestEgressPolicyGatewayNeverAllowedViaGenericConnect(t *testing.T) {
-	pol := NewEgressPolicy([]string{"api.anthropic.com", "registry.npmjs.org"}, []string{"api.anthropic.com"})
+	pol := NewEgressPolicy([]string{"api.anthropic.com", "github.com", "registry.npmjs.org"}, []string{"api.anthropic.com"}, []string{"github.com"})
 	if !pol.IsGatewayHost("api.anthropic.com") {
 		t.Fatal("expected api.anthropic.com to be a gateway host")
 	}
+	if !pol.IsGitHost("github.com") {
+		t.Fatal("expected github.com to be a git host")
+	}
 	if pol.IsAllowedConnectHost("api.anthropic.com") {
 		t.Fatal("gateway host must NEVER be allowed via generic CONNECT even if also listed in allowedHosts")
+	}
+	if pol.IsAllowedConnectHost("github.com") {
+		t.Fatal("git host must NEVER be allowed via generic CONNECT even if also listed in allowedHosts")
 	}
 	if !pol.IsAllowedConnectHost("registry.npmjs.org") {
 		t.Fatal("expected registry.npmjs.org to be allowed via CONNECT")
@@ -43,7 +49,7 @@ func TestEgressProxySNIMismatchRejectedBeforeDial(t *testing.T) {
 	var blockedReason string
 	var mu sync.Mutex
 
-	pol := NewEgressPolicy([]string{"cdn.example.com"}, []string{"api.anthropic.com"})
+	pol := NewEgressPolicy([]string{"cdn.example.com"}, []string{"api.anthropic.com"}, nil)
 	proxy := &EgressProxy{
 		ThreadID:   "thread-sni",
 		Generation: 1,
@@ -138,7 +144,7 @@ func TestEgressProxyScopedTLSGatewayAuthCacheAndSSE(t *testing.T) {
 		return http.ErrUseLastResponse
 	}
 
-	pol := NewEgressPolicy(nil, []string{"api.anthropic.com"})
+	pol := NewEgressPolicy(nil, []string{"api.anthropic.com"}, nil)
 	proxy := &EgressProxy{
 		ThreadID:       "thread-gw",
 		Generation:     3,
@@ -258,7 +264,7 @@ func TestEgressProxyScopedTLSGatewayAuthCacheAndSSE(t *testing.T) {
 }
 
 func TestEgressPolicyLiveRevocationClosesActiveConns(t *testing.T) {
-	pol := NewEgressPolicy([]string{"example.com"}, nil)
+	pol := NewEgressPolicy([]string{"example.com"}, nil, []string{"github.com"})
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
@@ -266,13 +272,27 @@ func TestEgressPolicyLiveRevocationClosesActiveConns(t *testing.T) {
 	untrack := pol.Track("example.com", c2)
 	defer untrack()
 
-	// Updating policy without example.com must immediately close c2.
-	pol.Update(nil, nil)
+	gitCtx, cancelGit := context.WithCancel(context.Background())
+	defer cancelGit()
+	untrackGit := pol.TrackCancel("git:github.com", cancelGit)
+	defer untrackGit()
+
+	// Updating policy without example.com (keeping github.com in gitHosts) must close c2
+	// WITHOUT cancelling unrelated active Git operations.
+	pol.Update(nil, nil, []string{"github.com"})
 
 	buf := make([]byte, 1)
 	_ = c1.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := c1.Read(buf); err == nil {
 		t.Fatal("expected revoked connection to be closed")
+	}
+	if gitCtx.Err() != nil {
+		t.Fatal("updating allowedHosts unexpectedly cancelled active git host stream")
+	}
+	// Removing github.com from gitHosts cancels active git context immediately.
+	pol.Update(nil, nil, nil)
+	if gitCtx.Err() == nil {
+		t.Fatal("removing git host did not cancel active git context")
 	}
 }
 
@@ -366,6 +386,9 @@ func TestForwardMCPStreamStampsHostIngressPreface(t *testing.T) {
 
 	select {
 	case got := <-gotCh:
+		if got.preface.Version != containerbridge.IngressProtocolVersion {
+			t.Fatalf("expected IngressProtocolVersion (%d), got %d", containerbridge.IngressProtocolVersion, got.preface.Version)
+		}
 		if got.preface.ThreadID != "thread-mcp-42" || got.preface.Generation != 7 || got.preface.Confinement != "container" || got.preface.Channel != "mcp" {
 			t.Fatalf("unexpected preface: %+v", got.preface)
 		}
@@ -488,12 +511,16 @@ func TestHandleAttachIdempotentReusesHealthySession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol := NewEgressPolicy([]string{"old.example"}, []string{"api.anthropic.com"})
+	pol := NewEgressPolicy([]string{"old.example"}, []string{"api.anthropic.com"}, []string{"old.git.example"})
 	ac := &attachedContainer{
 		threadID:       "thread-idem",
 		containerID:    "cid-idem",
 		generation:     3,
-		bridgeVersion:  "0.3.0-m1",
+		bridgeVersion:  "0.3.0-m2",
+		bridgeUser:     defaultBridgeUser,
+		bridgeUID:      65532,
+		harnessUser:    "1000:1000",
+		fsRoots:        map[string]string{"workspace": "/workspace", "home": "/noli/home"},
 		ca:             ca,
 		policy:         pol,
 		controlSession: ctrlCli,
@@ -510,8 +537,10 @@ func TestHandleAttachIdempotentReusesHealthySession(t *testing.T) {
 		ThreadID:     "thread-idem",
 		ContainerID:  "cid-idem",
 		Generation:   3,
+		HarnessUser:  "1000:1000",
 		AllowedHosts: []string{"new.example"},
 		GatewayHosts: []string{"api.anthropic.com"},
+		GitHosts:     []string{"github.com"},
 	})
 	if !resp.OK {
 		t.Fatalf("expected idempotent attach OK, got %+v", resp)
@@ -519,11 +548,20 @@ func TestHandleAttachIdempotentReusesHealthySession(t *testing.T) {
 	if resp.CAPem != string(ca.CertPEM) {
 		t.Fatal("idempotent attach unexpectedly rotated CA")
 	}
+	if resp.ControlAPIVersion != containerbridge.ControlAPIVersion || resp.ProtocolVersion != containerbridge.BridgeProtocolVersion {
+		t.Fatalf("unexpected versions on idempotent attach: %+v", resp)
+	}
+	if !resp.Capabilities["spec_stdin"] || !resp.Capabilities["blocked_watch"] {
+		t.Fatalf("expected spec_stdin and blocked_watch capabilities, got %+v", resp.Capabilities)
+	}
 	if ctrlCli.IsClosed() || bulkCli.IsClosed() {
 		t.Fatal("idempotent attach closed healthy yamux sessions")
 	}
 	if !pol.IsAllowedConnectHost("new.example") || pol.IsAllowedConnectHost("old.example") {
 		t.Fatal("idempotent attach did not update policy in place")
+	}
+	if !pol.IsGitHost("github.com") || pol.IsGitHost("old.git.example") {
+		t.Fatal("idempotent attach did not update git_hosts in place")
 	}
 }
 
@@ -548,7 +586,7 @@ func TestEgressProxyHardening(t *testing.T) {
 	p1, p2 := net.Pipe()
 	defer p1.Close()
 	defer p2.Close()
-	pol := NewEgressPolicy([]string{"example.com"}, nil)
+	pol := NewEgressPolicy([]string{"example.com"}, nil, nil)
 	proxy := &EgressProxy{Policy: pol}
 	done := make(chan struct{})
 	go func() {
@@ -587,7 +625,7 @@ func TestEgressProxyHardening(t *testing.T) {
 	dialCtx, cancelDial := context.WithCancel(context.Background())
 	untrack := pol.TrackCancel("example.com", cancelDial)
 	defer untrack()
-	pol.Update(nil, nil)
+	pol.Update(nil, nil, nil)
 	if dialCtx.Err() == nil {
 		t.Fatal("expected TrackCancel context cancelled on revocation")
 	}
@@ -600,7 +638,7 @@ func TestEgressProxyHardening(t *testing.T) {
 		Header:        http.Header{},
 		Body:          io.NopCloser(strings.NewReader("")),
 	}
-	if err := writeStreamedResponse(&out, http.MethodGet, resp204); err != nil {
+	if err := writeStreamedResponse(&out, http.MethodGet, resp204, false); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(out.String(), "Transfer-Encoding: chunked") {

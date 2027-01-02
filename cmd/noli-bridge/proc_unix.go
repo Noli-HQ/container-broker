@@ -32,6 +32,14 @@ func isAddrInUse(err error) bool {
 	return errors.Is(err, syscall.EADDRINUSE)
 }
 
+func isConnRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func isPtyEOF(err error) bool {
+	return errors.Is(err, syscall.EIO)
+}
+
 func setProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
@@ -40,22 +48,28 @@ func killProcessGroup(pid int, sigName string) {
 	if pid <= 0 {
 		return
 	}
-	sig := parseSignal(sigName)
+	sig, ok := parseSignal(sigName)
+	if !ok {
+		return
+	}
 	_ = syscall.Kill(-pid, sig)
 }
 
-func parseSignal(name string) syscall.Signal {
+// parseSignal strictly allowlists HUP, INT, TERM, KILL, QUIT (rejecting unknown signals like WINCH).
+func parseSignal(name string) (syscall.Signal, bool) {
 	switch strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(name), "SIG")) {
-	case "INT":
-		return syscall.SIGINT
-	case "KILL":
-		return syscall.SIGKILL
 	case "HUP":
-		return syscall.SIGHUP
+		return syscall.SIGHUP, true
+	case "INT":
+		return syscall.SIGINT, true
+	case "TERM":
+		return syscall.SIGTERM, true
+	case "KILL":
+		return syscall.SIGKILL, true
 	case "QUIT":
-		return syscall.SIGQUIT
+		return syscall.SIGQUIT, true
 	default:
-		return syscall.SIGTERM
+		return 0, false
 	}
 }
 

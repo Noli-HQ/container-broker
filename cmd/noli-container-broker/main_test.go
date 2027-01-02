@@ -4,10 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/Noli-HQ/container-broker/internal/containerbridge"
+	"github.com/Noli-HQ/container-broker/internal/containerbroker"
 )
 
 func TestPumpExecFramesEnforcesMaxStdoutBytes(t *testing.T) {
@@ -34,5 +40,221 @@ func TestPumpExecFramesEnforcesMaxStdoutBytes(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "exceeded limit of 1024 bytes") {
 		t.Fatalf("expected clear limit error on stderr, got %q", errBuf.String())
+	}
+}
+
+func startFakeExecBrokerSocket(t *testing.T) (string, <-chan struct {
+	req   containerbroker.ControlRequest
+	stdin []byte
+}) {
+	t.Helper()
+	var dir string
+	if runtime.GOOS == "windows" {
+		dir = t.TempDir()
+	} else {
+		var err error
+		dir, err = os.MkdirTemp("/tmp", "noli-cli-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	}
+	sock := filepath.Join(dir, "ctl.sock")
+	if runtime.GOOS == "windows" {
+		t.Skip("unix control socket test helper")
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	gotCh := make(chan struct {
+		req   containerbroker.ControlRequest
+		stdin []byte
+	}, 1)
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		var req containerbroker.ControlRequest
+		if err := containerbridge.ReadJSONLine(br, 64*1024, &req); err != nil {
+			return
+		}
+		_ = containerbridge.WriteJSONLine(conn, containerbroker.ControlResponse{OK: true})
+		var stdinData []byte
+		for {
+			kind, payload, err := containerbridge.ReadExecFrame(br)
+			if err != nil {
+				break
+			}
+			if kind == containerbridge.ExecFrameStdin {
+				stdinData = append(stdinData, payload...)
+			} else if kind == containerbridge.ExecFrameEOF {
+				break
+			}
+		}
+		gotCh <- struct {
+			req   containerbroker.ControlRequest
+			stdin []byte
+		}{req: req, stdin: stdinData}
+
+		_ = containerbridge.WriteExecFrame(conn, containerbridge.ExecFrameStdout, []byte("ok-out"))
+		var exitBuf [4]byte
+		binary.BigEndian.PutUint32(exitBuf[:], 0)
+		_ = containerbridge.WriteExecFrame(conn, containerbridge.ExecFrameExit, exitBuf[:])
+	}()
+
+	return sock, gotCh
+}
+
+func TestExecStdioSpecStdinPreservesBufferedPayloadAndEnv(t *testing.T) {
+	// Direct unit check on readExecSpecFromStdin with trailing binary bytes in the same buffer.
+	specLine := `{"env":["MCP_TOKEN=super-secret-bearer-123","FOO=bar=baz"],"cmd":["/bin/echo","hello"]}` + "\n"
+	trailing := []byte("immediate-stdin-payload\x00\xff\nline2")
+	combined := append([]byte(specLine), trailing...)
+
+	env, cmd, restBR, err := readExecSpecFromStdin(bytes.NewReader(combined))
+	if err != nil {
+		t.Fatalf("readExecSpecFromStdin failed: %v", err)
+	}
+	if len(env) != 2 || env[0] != "MCP_TOKEN=super-secret-bearer-123" || env[1] != "FOO=bar=baz" {
+		t.Fatalf("unexpected env: %v", env)
+	}
+	if len(cmd) != 2 || cmd[0] != "/bin/echo" || cmd[1] != "hello" {
+		t.Fatalf("unexpected cmd: %v", cmd)
+	}
+	gotRest, err := io.ReadAll(restBR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotRest, trailing) {
+		t.Fatalf("buffered trailing stdin bytes lost: got %x want %x", gotRest, trailing)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// End-to-end through runExecStdioIO over control socket.
+	sock, gotCh := startFakeExecBrokerSocket(t)
+	var stdout, stderr bytes.Buffer
+	rc := runExecStdioIO(
+		[]string{"--control", sock, "--thread", "t-spec", "--user", "1000:1000", "--spec-stdin"},
+		bytes.NewReader(combined),
+		&stdout,
+		&stderr,
+	)
+	if rc != 0 {
+		t.Fatalf("expected rc 0, got %d stderr=%q", rc, stderr.String())
+	}
+	if stdout.String() != "ok-out" {
+		t.Fatalf("unexpected stdout: %q", stdout.String())
+	}
+	got := <-gotCh
+	if len(got.req.Env) != 2 || got.req.Env[0] != "MCP_TOKEN=super-secret-bearer-123" {
+		t.Fatalf("broker did not receive env from spec-stdin: %+v", got.req.Env)
+	}
+	if len(got.req.Cmd) != 2 || got.req.Cmd[0] != "/bin/echo" {
+		t.Fatalf("broker did not receive cmd from spec-stdin: %+v", got.req.Cmd)
+	}
+	if !bytes.Equal(got.stdin, trailing) {
+		t.Fatalf("broker did not receive buffered trailing stdin payload: got %x want %x", got.stdin, trailing)
+	}
+}
+
+func TestExecStdioSpecStdinRejectionsAndSecretFreeErrors(t *testing.T) {
+	const secret = "SECRET-BEARER-TOKEN-DO-NOT-LEAK-987654"
+
+	// 1. Oversized (> 256 KiB) spec line rejected without leaking secret.
+	huge := `{"env":["TOKEN=` + secret + strings.Repeat("x", maxSpecStdinBytes) + `"],"cmd":["true"]}` + "\n"
+	_, _, _, err := readExecSpecFromStdin(strings.NewReader(huge))
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("expected secret-free error on >256KiB spec, got: %v", err)
+	}
+
+	// 2. EOF before newline rejected without leaking secret.
+	noNewline := `{"env":["TOKEN=` + secret + `"],"cmd":["true"]}`
+	_, _, _, err = readExecSpecFromStdin(strings.NewReader(noNewline))
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("expected secret-free error on EOF before newline, got: %v", err)
+	}
+
+	// 3. Invalid JSON containing secret never echoes raw JSON or secret.
+	badJSON := `{"env":["TOKEN=` + secret + `"],"cmd":` + "\n"
+	_, _, _, err = readExecSpecFromStdin(strings.NewReader(badJSON))
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("expected secret-free error on invalid JSON, got: %v", err)
+	}
+
+	// 4. Empty cmd rejected.
+	_, _, _, err = readExecSpecFromStdin(strings.NewReader(`{"env":["A=1"],"cmd":[]}` + "\n"))
+	if err == nil {
+		t.Fatal("expected empty cmd rejected")
+	}
+
+	// 5. Invalid env entry (missing '=') never echoes value/secret.
+	badEnv := `{"env":["NO_EQUALS_` + secret + `"],"cmd":["true"]}` + "\n"
+	_, _, _, err = readExecSpecFromStdin(strings.NewReader(badEnv))
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("expected secret-free error on invalid env entry, got: %v", err)
+	}
+
+	// 6. NUL byte in env rejected without echoing secret.
+	nulEnv := `{"env":["K=` + secret + `\u0000x"],"cmd":["true"]}` + "\n"
+	_, _, _, err = readExecSpecFromStdin(strings.NewReader(nulEnv))
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("expected secret-free error on NUL in env, got: %v", err)
+	}
+
+	// 7. Mutual exclusion with --env flag and trailing positional command args.
+	var out, errBuf bytes.Buffer
+	rc := runExecStdioIO(
+		[]string{"--control", "/tmp/unused.sock", "--thread", "t1", "--spec-stdin", "--env", "A=1"},
+		strings.NewReader(`{"cmd":["true"]}`+"\n"),
+		&out,
+		&errBuf,
+	)
+	if rc != 2 {
+		t.Fatalf("expected rc 2 when combining --spec-stdin with --env, got %d", rc)
+	}
+
+	errBuf.Reset()
+	rc = runExecStdioIO(
+		[]string{"--control", "/tmp/unused.sock", "--thread", "t1", "--spec-stdin", "--", "/bin/true"},
+		strings.NewReader(`{"cmd":["true"]}`+"\n"),
+		&out,
+		&errBuf,
+	)
+	if rc != 2 {
+		t.Fatalf("expected rc 2 when combining --spec-stdin with positional cmd, got %d", rc)
+	}
+}
+
+func TestExecStdioArgvModeCompatibility(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix control socket test helper")
+	}
+	sock, gotCh := startFakeExecBrokerSocket(t)
+	var stdout, stderr bytes.Buffer
+	rc := runExecStdioIO(
+		[]string{"--control", sock, "--thread", "t-argv", "--env", "A=1", "--", "git-upload-pack", "/workspace"},
+		strings.NewReader("argv-stdin"),
+		&stdout,
+		&stderr,
+	)
+	if rc != 0 {
+		t.Fatalf("expected rc 0 in argv mode, got %d stderr=%q", rc, stderr.String())
+	}
+	got := <-gotCh
+	if len(got.req.Env) != 1 || got.req.Env[0] != "A=1" || len(got.req.Cmd) != 2 || got.req.Cmd[0] != "git-upload-pack" {
+		t.Fatalf("argv mode request mismatch: %+v", got.req)
+	}
+	if string(got.stdin) != "argv-stdin" {
+		t.Fatalf("argv mode stdin mismatch: %q", string(got.stdin))
 	}
 }

@@ -1,0 +1,946 @@
+package containerbroker
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Noli-HQ/container-broker/internal/containerbridge"
+	"github.com/hashicorp/yamux"
+)
+
+func writeDockerStdoutFrame(w io.Writer, payload []byte) error {
+	var hdr [8]byte
+	hdr[0] = containerbridge.DockerStreamStdout
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(payload)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+// fakeDockerServer simulates the Docker Engine API over a Unix socket (or Windows named pipe)
+// so broker attach/handshake/exec_stdio paths can be tested deterministically without Docker.
+type fakeDockerServer struct {
+	endpoint     string
+	mu           sync.Mutex
+	execConfigs  map[string]ExecCreateConfig
+	inspectCount atomic.Int64
+	onHijack     func(execID string, cfg ExecCreateConfig, conn net.Conn)
+	closeFn      func()
+}
+
+func startFakeDockerServer(t *testing.T, onHijack func(execID string, cfg ExecCreateConfig, conn net.Conn)) *fakeDockerServer {
+	t.Helper()
+	dir := shortSocketTempDir(t, "noli-dkr-*")
+	sock := filepath.Join(dir, "docker.sock")
+	ln, err := listenOwnerOnlySocket(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fds := &fakeDockerServer{
+		endpoint:    sock,
+		execConfigs: make(map[string]ExecCreateConfig),
+		onHijack:    onHijack,
+		closeFn:     func() { _ = ln.Close() },
+	}
+	if runtime.GOOS != "windows" {
+		fds.endpoint = "unix://" + sock
+	}
+	t.Cleanup(fds.closeFn)
+
+	var seq atomic.Int64
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				br := bufio.NewReader(c)
+				for {
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						_ = c.Close()
+						return
+					}
+					switch {
+					case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/exec"):
+						var cfg ExecCreateConfig
+						_ = json.NewDecoder(req.Body).Decode(&cfg)
+						_ = req.Body.Close()
+						id := fmt.Sprintf("exec-%d", seq.Add(1))
+						fds.mu.Lock()
+						fds.execConfigs[id] = cfg
+						fds.mu.Unlock()
+						body := fmt.Sprintf(`{"Id":%q}`, id)
+						_, _ = fmt.Fprintf(c, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+					case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/start"):
+						_, _ = io.ReadAll(req.Body)
+						_ = req.Body.Close()
+						parts := strings.Split(strings.Trim(req.URL.Path, "/"), "/")
+						execID := parts[len(parts)-2]
+						fds.mu.Lock()
+						cfg := fds.execConfigs[execID]
+						fds.mu.Unlock()
+						_, _ = io.WriteString(c, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+						if fds.onHijack != nil {
+							fds.onHijack(execID, cfg, &bufferedConn{Conn: c, r: br})
+						}
+						_ = c.Close()
+						return
+					case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/json"):
+						_ = req.Body.Close()
+						fds.inspectCount.Add(1)
+						body := `{"ID":"exec","Running":false,"ExitCode":0,"Pid":0}`
+						_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+					default:
+						_ = req.Body.Close()
+						_, _ = io.WriteString(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						_ = c.Close()
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	return fds
+}
+
+func TestAttachHandshakeVersionAndPortVerification(t *testing.T) {
+	// 1. Version mismatch from bridge taints with version_mismatch.
+	fdsVer := startFakeDockerServer(t, func(_ string, _ ExecCreateConfig, conn net.Conn) {
+		br := bufio.NewReader(conn)
+		var bh containerbridge.BrokerHello
+		_ = containerbridge.ReadJSONLine(br, containerbridge.MaxHelloLineBytes, &bh)
+		raw, _ := json.Marshal(containerbridge.BridgeHello{
+			ProtocolVersion: 1,
+			BridgeVersion:   "old-v1",
+			Lane:            bh.Lane,
+			BoundPort:       containerbridge.DefaultMcpPort,
+		})
+		_ = writeDockerStdoutFrame(conn, append(raw, '\n'))
+	})
+	b := NewBroker("test", "", "", fdsVer.endpoint)
+	resp := b.handleAttach(context.Background(), ControlRequest{
+		Op:          "attach",
+		ThreadID:    "t-ver",
+		ContainerID: "cid-ver",
+		Generation:  1,
+		HarnessUser: "1000:1000",
+	})
+	if resp.OK || !resp.Tainted || resp.TaintReason != "version_mismatch" || resp.ErrorCode != "version_mismatch" {
+		t.Fatalf("expected tainted version_mismatch, got %+v", resp)
+	}
+
+	// 2. Bulk gateway port mismatch taints with bridge_error / port_mismatch.
+	fdsPort := startFakeDockerServer(t, func(_ string, _ ExecCreateConfig, conn net.Conn) {
+		br := bufio.NewReader(conn)
+		var bh containerbridge.BrokerHello
+		_ = containerbridge.ReadJSONLine(br, containerbridge.MaxHelloLineBytes, &bh)
+		hello := containerbridge.BridgeHello{
+			ProtocolVersion: containerbridge.BridgeProtocolVersion,
+			BridgeVersion:   "v2",
+			Lane:            bh.Lane,
+			BoundPort:       containerbridge.DefaultMcpPort,
+		}
+		if bh.Lane == containerbridge.LaneBulk {
+			if bh.GatewayPort != containerbridge.DefaultGatewayPort {
+				t.Errorf("expected BrokerHello.GatewayPort=%d, got %d", containerbridge.DefaultGatewayPort, bh.GatewayPort)
+			}
+			hello.BoundPort = containerbridge.DefaultEgressPort
+			hello.BoundGatewayPort = 19999 // wrong gateway port!
+		}
+		raw, _ := json.Marshal(hello)
+		_ = writeDockerStdoutFrame(conn, append(raw, '\n'))
+		if bh.Lane == containerbridge.LaneControl {
+			// Keep control conn open briefly until broker closes it on bulk failure.
+			_, _ = io.Copy(io.Discard, br)
+		}
+	})
+	b2 := NewBroker("test", "", "", fdsPort.endpoint)
+	resp2 := b2.handleAttach(context.Background(), ControlRequest{
+		Op:          "attach",
+		ThreadID:    "t-port",
+		ContainerID: "cid-port",
+		Generation:  1,
+		HarnessUser: "1000:1000",
+	})
+	if resp2.OK || !resp2.Tainted || resp2.ErrorCode != "port_mismatch" || resp2.TaintReason != "bridge_error" {
+		t.Fatalf("expected tainted port_mismatch/bridge_error, got %+v", resp2)
+	}
+
+	// 3. Port squat on 18082 taints with port_squat.
+	fdsSquat := startFakeDockerServer(t, func(_ string, _ ExecCreateConfig, conn net.Conn) {
+		br := bufio.NewReader(conn)
+		var bh containerbridge.BrokerHello
+		_ = containerbridge.ReadJSONLine(br, containerbridge.MaxHelloLineBytes, &bh)
+		hello := containerbridge.BridgeHello{
+			ProtocolVersion: containerbridge.BridgeProtocolVersion,
+			BridgeVersion:   "v2",
+			Lane:            bh.Lane,
+			BoundPort:       containerbridge.DefaultMcpPort,
+		}
+		if bh.Lane == containerbridge.LaneBulk {
+			hello.BoundPort = 0
+			hello.Error = "bind 127.0.0.1:18082: address already in use"
+			hello.ErrorCode = "port_squat"
+		}
+		raw, _ := json.Marshal(hello)
+		_ = writeDockerStdoutFrame(conn, append(raw, '\n'))
+		if bh.Lane == containerbridge.LaneControl {
+			_, _ = io.Copy(io.Discard, br)
+		}
+	})
+	b3 := NewBroker("test", "", "", fdsSquat.endpoint)
+	resp3 := b3.handleAttach(context.Background(), ControlRequest{
+		Op:          "attach",
+		ThreadID:    "t-squat",
+		ContainerID: "cid-squat",
+		Generation:  1,
+		HarnessUser: "1000:1000",
+	})
+	if resp3.OK || !resp3.Tainted || resp3.TaintReason != "port_squat" {
+		t.Fatalf("expected tainted port_squat, got %+v", resp3)
+	}
+}
+
+func TestStrictNumericHarnessUserAndExecStdioTTYAndAbortOnlyInspect(t *testing.T) {
+	// 1. validateHarnessUser rejects all unsafe forms and accepts 655320:1000.
+	badUsers := []string{"", "0", "0:0", "0:1000", "1000:0", "00:1000", "01000:1000", "root", "root:root", "65532:1000", "1000", "1000:1000:1000", "-1:1000"}
+	for _, u := range badUsers {
+		if err := validateHarnessUser(u, 65532); err == nil {
+			t.Errorf("expected validateHarnessUser(%q, 65532) to reject", u)
+		}
+	}
+	for _, u := range []string{"1000:1000", "501:20", "655320:1000"} {
+		if err := validateHarnessUser(u, 65532); err != nil {
+			t.Errorf("expected validateHarnessUser(%q, 65532) to accept, got %v", u, err)
+		}
+	}
+
+	// 2. attach rejects missing or invalid harness_user.
+	b := NewBroker("test", "", "", "/nonexistent")
+	for _, bad := range []string{"", "0:0", "root", "65532:1000"} {
+		r := b.handleAttach(context.Background(), ControlRequest{
+			Op:          "attach",
+			ThreadID:    "t-hu",
+			ContainerID: "cid",
+			Generation:  1,
+			HarnessUser: bad,
+		})
+		if r.OK || r.ErrorCode != "invalid_harness_user" {
+			t.Fatalf("attach(%q) expected invalid_harness_user, got %+v", bad, r)
+		}
+	}
+
+	// 3. exec_stdio enforces strict harness_user equality, passes --tty flags + ExecFrameResize,
+	//    and only calls ExecInspect on abort (not on fast normal exit — Amendment #7).
+	gotResizeCh := make(chan [2]uint16, 1)
+	gotCmdCh := make(chan ExecCreateConfig, 2)
+	holdCh := make(chan struct{})
+
+	fds := startFakeDockerServer(t, func(_ string, cfg ExecCreateConfig, conn net.Conn) {
+		gotCmdCh <- cfg
+		br := bufio.NewReader(conn)
+		if strings.Contains(strings.Join(cfg.Cmd, " "), "hold-abort") {
+			// Wait for abort signal/close from broker.
+			_, _, _ = containerbridge.ReadExecFrame(br)
+			close(holdCh)
+			return
+		}
+		// Read resize frame sent from client through broker.
+		kind, payload, err := containerbridge.ReadExecFrame(br)
+		if err == nil && kind == containerbridge.ExecFrameResize {
+			if c, r, perr := containerbridge.ParseExecResizePayload(payload); perr == nil {
+				gotResizeCh <- [2]uint16{c, r}
+			}
+		}
+		// Write ExecFrameExit(0) framed in Docker stdout stream.
+		var frame bytes.Buffer
+		var exitBuf [4]byte
+		binary.BigEndian.PutUint32(exitBuf[:], 0)
+		_ = containerbridge.WriteExecFrame(&frame, containerbridge.ExecFrameExit, exitBuf[:])
+		_ = writeDockerStdoutFrame(conn, frame.Bytes())
+	})
+
+	broker := NewBroker("test", "", "", fds.endpoint)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	broker.containers["t-exec"] = &attachedContainer{
+		threadID:    "t-exec",
+		containerID: "cid-exec",
+		generation:  1,
+		bridgeUID:   65532,
+		harnessUser: "655320:1000",
+		ctx:         ctx,
+		cancel:      cancel,
+	}
+
+	// Mismatched user rejected before Docker ExecCreate.
+	p1, p2 := net.Pipe()
+	go broker.handleControlConn(ctx, p2)
+	_ = containerbridge.WriteJSONLine(p1, ControlRequest{
+		Op:       "exec_stdio",
+		ThreadID: "t-exec",
+		User:     "1000:1000",
+		Cmd:      []string{"/bin/true"},
+	})
+	var badResp ControlResponse
+	if err := containerbridge.ReadJSONLine(bufio.NewReader(p1), 8192, &badResp); err != nil {
+		t.Fatal(err)
+	}
+	_ = p1.Close()
+	if badResp.OK || badResp.ErrorCode != "invalid_harness_user" {
+		t.Fatalf("expected mismatched exec_stdio user rejected, got %+v", badResp)
+	}
+
+	// Normal TTY exec_stdio with resize: passes --tty --cols 110 --rows 35 --, Tty:false, and 0 ExecInspect calls!
+	c1, c2 := net.Pipe()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		broker.handleControlConn(ctx, c2)
+	}()
+	_ = containerbridge.WriteJSONLine(c1, ControlRequest{
+		Op:       "exec_stdio",
+		ThreadID: "t-exec",
+		TTY:      true,
+		Cols:     110,
+		Rows:     35,
+		Cmd:      []string{"/bin/sh"},
+	})
+	c1BR := bufio.NewReader(c1)
+	var okResp ControlResponse
+	if err := containerbridge.ReadJSONLine(c1BR, 8192, &okResp); err != nil || !okResp.OK {
+		t.Fatalf("expected TTY exec_stdio OK, got %+v err=%v", okResp, err)
+	}
+	if err := containerbridge.WriteExecResizeFrame(c1, 140, 44); err != nil {
+		t.Fatal(err)
+	}
+	kind, payload, err := containerbridge.ReadExecFrame(c1BR)
+	if err != nil || kind != containerbridge.ExecFrameExit || binary.BigEndian.Uint32(payload) != 0 {
+		t.Fatalf("expected ExecFrameExit(0), got kind=%d payload=%x err=%v", kind, payload, err)
+	}
+	_ = c1.Close()
+	<-done1
+
+	cfg := <-gotCmdCh
+	if cfg.Tty {
+		t.Fatal("Docker ExecCreate MUST always use Tty:false even for --tty")
+	}
+	if cfg.User != "655320:1000" {
+		t.Fatalf("expected harness_user 655320:1000, got %q", cfg.User)
+	}
+	wantCmd := "/noli/bin/noli-bridge run --tty --cols 110 --rows 35 -- /bin/sh"
+	if strings.Join(cfg.Cmd, " ") != wantCmd {
+		t.Fatalf("unexpected wrapped TTY cmd: got %q want %q", strings.Join(cfg.Cmd, " "), wantCmd)
+	}
+	if sz := <-gotResizeCh; sz != [2]uint16{140, 44} {
+		t.Fatalf("expected forwarded resize [140 44], got %v", sz)
+	}
+	if fds.inspectCount.Load() != 0 {
+		t.Fatalf("fast normal exit should make 0 ExecInspect calls (Amendment #7), got %d", fds.inspectCount.Load())
+	}
+
+	// Abort path (client disconnects before exit) MUST run bounded waitExecExit (ExecInspect >= 1).
+	a1, a2 := net.Pipe()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		broker.handleControlConn(ctx, a2)
+	}()
+	_ = containerbridge.WriteJSONLine(a1, ControlRequest{
+		Op:       "exec_stdio",
+		ThreadID: "t-exec",
+		Cmd:      []string{"hold-abort"},
+	})
+	var okResp2 ControlResponse
+	if err := containerbridge.ReadJSONLine(bufio.NewReader(a1), 8192, &okResp2); err != nil || !okResp2.OK {
+		t.Fatalf("expected abort-test exec_stdio OK, got %+v err=%v", okResp2, err)
+	}
+	_ = a1.Close() // Disconnect before exit!
+	<-holdCh
+	<-done2
+	if fds.inspectCount.Load() < 1 {
+		t.Fatalf("expected abort path to call ExecInspect via waitExecExit, got %d", fds.inspectCount.Load())
+	}
+}
+
+func TestTrueLaneIsolationAndBulkDropKeepsControlAndExecAlive(t *testing.T) {
+	// Set up a mock ingress socket to verify MCP requests on LaneControl still succeed.
+	dir := shortSocketTempDir(t, "noli-iso-*")
+	inSock := filepath.Join(dir, "in.sock")
+	inLn, err := listenOwnerOnlySocket(inSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inLn.Close()
+	go func() {
+		for {
+			c, err := inLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				var pref containerbridge.IngressPreface
+				_ = containerbridge.ReadJSONLine(br, 8192, &pref)
+				_, _ = br.ReadString('\n')
+				_, _ = io.WriteString(conn, "mcp-alive")
+			}(c)
+		}
+	}()
+
+	// Wire control yamux pair and bulk yamux pair.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	ctrlSrv, _ := yamux.Server(c1, containerbridge.YamuxConfig())
+	defer ctrlSrv.Close()
+	ctrlCli, _ := yamux.Client(c2, containerbridge.YamuxConfig())
+	defer ctrlCli.Close()
+
+	b1, b2 := net.Pipe()
+	defer b1.Close()
+	defer b2.Close()
+	bulkSrv, _ := yamux.Server(b1, containerbridge.YamuxConfig())
+	defer bulkSrv.Close()
+	bulkCli, _ := yamux.Client(b2, containerbridge.YamuxConfig())
+	defer bulkCli.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bulkCtx, bulkCancel := context.WithCancel(ctx)
+
+	broker := &Broker{
+		IngressSocket: inSock,
+		preparedCAs:   make(map[string]preparedCAEntry),
+		containers:    make(map[string]*attachedContainer),
+	}
+	ac := &attachedContainer{
+		threadID:       "t-iso",
+		containerID:    "cid-iso",
+		generation:     1,
+		harnessUser:    "1000:1000",
+		bridgeUID:      65532,
+		policy:         NewEgressPolicy(nil, nil, nil),
+		controlSession: ctrlCli,
+		bulkSession:    bulkCli,
+		bulkCancel:     bulkCancel,
+		ctx:            ctx,
+		cancel:         cancel,
+		activeWake:     make(chan struct{}, 1),
+		previews:       make(map[int]*previewBinding),
+	}
+	broker.containers["t-iso"] = ac
+
+	go broker.serveLane(ctx, ac, ctrlCli, containerbridge.LaneControl)
+	bulkExited := make(chan struct{})
+	go func() {
+		defer close(bulkExited)
+		broker.serveLane(bulkCtx, ac, bulkCli, containerbridge.LaneBulk)
+	}()
+
+	// 1. Saturate bulk admission counters (simulate 192 bulk inbound + 64 dial_local)
+	//    and verify LaneControl MCP & ping still succeed immediately.
+	ac.bulkInboundActive.Store(containerbridge.MaxBulkInboundStreams)
+	ac.dialLocalActive.Store(containerbridge.MaxDialLocalStreams)
+
+	// Container -> Broker StreamKindDialLocal must be rejected (closed immediately without response).
+	ac.bulkInboundActive.Store(0)
+	badDialSt, err := bulkSrv.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = containerbridge.WriteStreamHeader(badDialSt, containerbridge.StreamHeader{Kind: containerbridge.StreamKindDialLocal, TargetPort: 3000})
+	_ = badDialSt.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if resp, rerr := io.ReadAll(badDialSt); rerr != nil || len(resp) != 0 {
+		t.Fatalf("expected Container->Broker dial_local rejected with empty EOF, got %q err=%v", string(resp), rerr)
+	}
+	_ = badDialSt.Close()
+
+	// Re-saturate bulk counters and test MCP + Ping on LaneControl.
+	ac.bulkInboundActive.Store(containerbridge.MaxBulkInboundStreams)
+	pingSt, err := ctrlSrv.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = containerbridge.WriteStreamHeader(pingSt, containerbridge.StreamHeader{Kind: containerbridge.StreamKindPing})
+	_ = pingSt.SetReadDeadline(time.Now().Add(2 * time.Second))
+	pong, _ := io.ReadAll(pingSt)
+	_ = pingSt.Close()
+	if string(pong) != "pong" {
+		t.Fatalf("LaneControl ping starved by bulk saturation: got %q", string(pong))
+	}
+	ac.bulkInboundActive.Store(0)
+	ac.dialLocalActive.Store(0)
+
+	// 2. Amendment #4: Drop LaneBulk completely! Attachment, ac.ctx (active execs), and LaneControl MCP MUST stay alive!
+	_ = bulkSrv.Close()
+	_ = b1.Close()
+	_ = b2.Close()
+
+	select {
+	case <-bulkExited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("bulk serveLane did not exit after bulk drop")
+	}
+
+	if ac.ctx.Err() != nil {
+		t.Fatal("dropping LaneBulk cancelled ac.ctx (would kill active exec_stdio harnesses!)")
+	}
+	broker.mu.RLock()
+	stillAttached := broker.containers["t-iso"]
+	broker.mu.RUnlock()
+	if stillAttached != ac {
+		t.Fatal("dropping LaneBulk removed attachment from broker.containers")
+	}
+	if ctrlCli.IsClosed() {
+		t.Fatal("dropping LaneBulk closed LaneControl session")
+	}
+
+	// Prove LaneControl MCP still works end-to-end after LaneBulk dropped!
+	mcpSt, err := ctrlSrv.OpenStream()
+	if err != nil {
+		t.Fatalf("open MCP stream after bulk drop failed: %v", err)
+	}
+	_ = containerbridge.WriteStreamHeader(mcpSt, containerbridge.StreamHeader{Kind: containerbridge.StreamKindMCP})
+	_, _ = io.WriteString(mcpSt, "POST /mcp\n")
+	_ = mcpSt.SetReadDeadline(time.Now().Add(2 * time.Second))
+	mcpResp, err := io.ReadAll(mcpSt)
+	_ = mcpSt.Close()
+	if err != nil || string(mcpResp) != "mcp-alive" {
+		t.Fatalf("MCP failed after bulk lane dropped: resp=%q err=%v", string(mcpResp), err)
+	}
+}
+
+func TestScopedTLSKeepAliveChunkedEarly401AndSmuggling(t *testing.T) {
+	var upstreamReqCount atomic.Int64
+	var gotCookies []string
+	var mu sync.Mutex
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamReqCount.Add(1)
+		mu.Lock()
+		gotCookies = append(gotCookies, r.Header.Get("Cookie"))
+		mu.Unlock()
+		if r.URL.Path == "/early-401" {
+			// Intentionally return 401 WITHOUT reading r.Body (unread request body!).
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"expired"}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "echo:%s:%s", r.URL.Path, string(body))
+	}))
+	defer upstream.Close()
+
+	ca, err := containerbridge.NewEphemeralCA("thread-ka")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca.CertPEM)
+
+	pol := NewEgressPolicy(nil, []string{"api.openai.com"}, nil)
+	proxy := &EgressProxy{
+		ThreadID:       "thread-ka",
+		Generation:     1,
+		CA:             ca,
+		Policy:         pol,
+		UpstreamClient: upstream.Client(),
+		Authorize: func(_ context.Context, req ProviderAuthRequest) (ProviderAuthResponse, error) {
+			if req.Version != containerbridge.IngressProtocolVersion {
+				t.Errorf("expected IngressProtocolVersion=1, got %d", req.Version)
+			}
+			if req.Path == "/authz-401" {
+				return ProviderAuthResponse{Allowed: false, DenyStatus: http.StatusUnauthorized, DenyReason: "token expired"}, nil
+			}
+			return ProviderAuthResponse{
+				Allowed:         true,
+				InjectHeaders:   map[string]string{"Authorization": "Bearer host-secret"},
+				UpstreamBaseURL: upstream.URL,
+			}, nil
+		},
+	}
+
+	dialGatewayTLS := func(t *testing.T) *tls.Conn {
+		t.Helper()
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			proxy.HandleConn(context.Background(), c)
+		}()
+		c1, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c1.Close() })
+		_, _ = io.WriteString(c1, "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n")
+		br := bufio.NewReader(c1)
+		if line, err := br.ReadString('\n'); err != nil || !strings.Contains(line, "200") {
+			t.Fatalf("CONNECT failed: %q %v", line, err)
+		}
+		_, _ = br.ReadString('\n')
+		tc := tls.Client(&bufferedConn{Conn: c1, r: br}, &tls.Config{
+			ServerName: "api.openai.com",
+			RootCAs:    pool,
+		})
+		if err := tc.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tc.Close() })
+		return tc
+	}
+
+	// Regression (a): Chunked POST followed by 2nd request on the SAME keep-alive TLS connection (Amendment #2).
+	tc := dialGatewayTLS(t)
+	tbr := bufio.NewReader(tc)
+	chunkedReq := "POST /v1/chat HTTP/1.1\r\nHost: api.openai.com\r\nCookie: stolen=1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n"
+	if _, err := io.WriteString(tc, chunkedReq); err != nil {
+		t.Fatal(err)
+	}
+	resp1, err := http.ReadResponse(tbr, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("chunked req 1 failed: %v", err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != 200 || string(body1) != "echo:/v1/chat:hello-world" {
+		t.Fatalf("chunked req 1 mismatch: status=%d body=%q", resp1.StatusCode, string(body1))
+	}
+
+	// 2nd request on same TLS connection must succeed cleanly!
+	req2 := "GET /v1/second HTTP/1.1\r\nHost: api.openai.com\r\nCookie: stolen=2\r\n\r\n"
+	if _, err := io.WriteString(tc, req2); err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := http.ReadResponse(tbr, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("2nd keep-alive req after chunked POST failed: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != 200 || string(body2) != "echo:/v1/second:" {
+		t.Fatalf("req 2 mismatch: status=%d body=%q", resp2.StatusCode, string(body2))
+	}
+
+	// Regression (b): Early 401 (both upstream early 401 AND authz early 401) with unread request body
+	// followed by a subsequent request on the SAME keep-alive TLS connection (Amendment #2).
+	earlyPayload := strings.Repeat("unread-body-data-", 100)
+	earlyReq := fmt.Sprintf("POST /early-401 HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: %d\r\n\r\n%s", len(earlyPayload), earlyPayload)
+	if _, err := io.WriteString(tc, earlyReq); err != nil {
+		t.Fatal(err)
+	}
+	resp3, err := http.ReadResponse(tbr, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("early-401 req failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", resp3.StatusCode)
+	}
+
+	authzEarlyReq := fmt.Sprintf("POST /authz-401 HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: %d\r\n\r\n%s", len(earlyPayload), earlyPayload)
+	if _, err := io.WriteString(tc, authzEarlyReq); err != nil {
+		t.Fatal(err)
+	}
+	resp4, err := http.ReadResponse(tbr, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("authz early-401 req failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp4.Body)
+	_ = resp4.Body.Close()
+	if resp4.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected authz 401, got %d", resp4.StatusCode)
+	}
+
+	// Follow-up request after BOTH early 401s must still parse cleanly on the same connection!
+	if _, err := io.WriteString(tc, "GET /v1/after-401 HTTP/1.1\r\nHost: api.openai.com\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp5, err := http.ReadResponse(tbr, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("follow-up req after early 401 failed: %v", err)
+	}
+	body5, _ := io.ReadAll(resp5.Body)
+	_ = resp5.Body.Close()
+	if resp5.StatusCode != 200 || string(body5) != "echo:/v1/after-401:" {
+		t.Fatalf("follow-up after early 401 mismatch: status=%d body=%q", resp5.StatusCode, string(body5))
+	}
+
+	// Verify Cookie was stripped on every upstream provider request.
+	mu.Lock()
+	for i, c := range gotCookies {
+		if c != "" {
+			t.Fatalf("Cookie leaked to upstream on req %d: %q", i, c)
+		}
+	}
+	mu.Unlock()
+
+	// Smuggling regression: simultaneous Content-Length + Transfer-Encoding: chunked MUST be rejected
+	// BEFORE http.ReadRequest (0 upstream dials)!
+	beforeCount := upstreamReqCount.Load()
+	tcSmug := dialGatewayTLS(t)
+	smugReq := "POST /v1/smug HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+	_, _ = io.WriteString(tcSmug, smugReq)
+	_ = tcSmug.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 64)
+	n, rerr := tcSmug.Read(buf)
+	if rerr == nil && n > 0 {
+		t.Fatalf("expected smuggled CL+TE connection rejected/closed, got %q", string(buf[:n]))
+	}
+	if upstreamReqCount.Load() != beforeCount {
+		t.Fatal("smuggled CL+TE request reached upstream!")
+	}
+}
+
+func TestScopedTLSWebSocketUpgradeSecurityAndLiveRevocation(t *testing.T) {
+	var badAcceptMode atomic.Bool
+	var upstreamDials atomic.Int64
+	var gotAuth, gotCookie string
+	var mu sync.Mutex
+
+	// Start a raw TLS server that speaks HTTP/1.1 + RFC 6455 WebSocket upgrade echo.
+	wsLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsLn.Close()
+	go func() {
+		for {
+			c, err := wsLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				gotAuth = req.Header.Get("Authorization")
+				gotCookie = req.Header.Get("Cookie")
+				mu.Unlock()
+
+				if req.URL.Path == "/http-first" {
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+					return
+				}
+
+				key := req.Header.Get("Sec-WebSocket-Key")
+				accept := computeWebSocketAccept(key)
+				if badAcceptMode.Load() {
+					accept = "INVALID-ACCEPT-VALUE"
+				}
+				_, _ = fmt.Fprintf(conn,
+					"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+					accept,
+				)
+				// Echo raw bytes bidirectionally so pipelined WS frames & revocation can be tested.
+				_, _ = io.Copy(conn, br)
+			}(c)
+		}
+	}()
+
+	ca, err := containerbridge.NewEphemeralCA("thread-ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca.CertPEM)
+
+	pol := NewEgressPolicy(nil, []string{"chatgpt.com"}, nil)
+	proxy := &EgressProxy{
+		ThreadID:   "thread-ws",
+		Generation: 5,
+		CA:         ca,
+		Policy:     pol,
+		UpstreamClient: &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return net.Dial("tcp4", wsLn.Addr().String())
+				},
+			},
+		},
+		UpstreamDialTLS: func(ctx context.Context, _, _, _ string) (net.Conn, error) {
+			upstreamDials.Add(1)
+			return net.Dial("tcp4", wsLn.Addr().String())
+		},
+		Authorize: func(_ context.Context, req ProviderAuthRequest) (ProviderAuthResponse, error) {
+			if req.Upgrade == "websocket" && !strings.HasPrefix(req.Path, "/backend-api/codex/") {
+				return ProviderAuthResponse{Allowed: false, DenyStatus: http.StatusForbidden, DenyReason: "ws path denied"}, nil
+			}
+			return ProviderAuthResponse{
+				Allowed:         true,
+				InjectHeaders:   map[string]string{"Authorization": "Bearer real-codex-oauth"},
+				UpstreamBaseURL: "http://" + wsLn.Addr().String(),
+			}, nil
+		},
+	}
+
+	openTLS := func(t *testing.T) *tls.Conn {
+		t.Helper()
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			proxy.HandleConn(context.Background(), c)
+		}()
+		c1, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c1.Close() })
+		_, _ = io.WriteString(c1, "CONNECT chatgpt.com:443 HTTP/1.1\r\nHost: chatgpt.com:443\r\n\r\n")
+		br := bufio.NewReader(c1)
+		if line, err := br.ReadString('\n'); err != nil || !strings.Contains(line, "200") {
+			t.Fatalf("CONNECT failed: %q %v", line, err)
+		}
+		_, _ = br.ReadString('\n')
+		tc := tls.Client(&bufferedConn{Conn: c1, r: br}, &tls.Config{
+			ServerName: "chatgpt.com",
+			RootCAs:    pool,
+		})
+		if err := tc.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tc.Close() })
+		return tc
+	}
+
+	validKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+
+	// 1. Invalid upgrade attacks rejected with 0 upstream dials: h2c, duplicate Upgrade, Host mismatch, body present, denied path.
+	attackReqs := []string{
+		"GET /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + validKey + "\r\n\r\n",
+		"GET /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + validKey + "\r\n\r\n",
+		"GET /backend-api/codex/responses HTTP/1.1\r\nHost: evil.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + validKey + "\r\n\r\n",
+		"GET /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + validKey + "\r\nContent-Length: 4\r\n\r\nbody",
+		"GET /forbidden-ws HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + validKey + "\r\n\r\n",
+	}
+	for idx, raw := range attackReqs {
+		tc := openTLS(t)
+		_, _ = io.WriteString(tc, raw)
+		resp, err := http.ReadResponse(bufio.NewReader(tc), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("attack %d read resp failed: %v", idx, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("attack %d expected 400/403, got %d", idx, resp.StatusCode)
+		}
+	}
+	if upstreamDials.Load() != 0 {
+		t.Fatalf("expected 0 upstream dials on invalid WS attacks, got %d", upstreamDials.Load())
+	}
+
+	// 2. Bad Sec-WebSocket-Accept from upstream fails closed with 502.
+	badAcceptMode.Store(true)
+	tcBad := openTLS(t)
+	_, _ = io.WriteString(tcBad,
+		"GET /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "+validKey+"\r\n\r\n")
+	badResp, err := http.ReadResponse(bufio.NewReader(tcBad), &http.Request{Method: http.MethodGet})
+	if err != nil || badResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on bad Sec-WebSocket-Accept, got resp=%v err=%v", badResp, err)
+	}
+	badAcceptMode.Store(false)
+
+	// 3. Prior keep-alive HTTP request + authorized wss:// upgrade with pipelined WS frame bytes,
+	//    stripping Cookie + Authorization, injecting host Bearer, then live revocation via update_policy!
+	tcOK := openTLS(t)
+	brOK := bufio.NewReader(tcOK)
+	// First, a normal HTTP keep-alive request on the same TLS conn (proves tbr stays unnested).
+	_, _ = io.WriteString(tcOK, "GET /http-first HTTP/1.1\r\nHost: chatgpt.com\r\n\r\n")
+	r1, err := http.ReadResponse(brOK, &http.Request{Method: http.MethodGet})
+	if err != nil || r1.StatusCode != 200 {
+		t.Fatalf("prior HTTP request failed: resp=%v err=%v", r1, err)
+	}
+	_, _ = io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+
+	// Immediately upgrade on the same TLS conn WITH pipelined WS frame bytes right after \r\n\r\n!
+	pipelinedFrame := "PIPELINED-WS-FRAME-123"
+	wsUpgrade := "GET /backend-api/codex/responses HTTP/1.1\r\n" +
+		"Host: chatgpt.com\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Sec-WebSocket-Version: 13\r\n" +
+		"Sec-WebSocket-Key: " + validKey + "\r\n" +
+		"Authorization: Bearer fake-container\r\n" +
+		"Cookie: session=evil\r\n\r\n" +
+		pipelinedFrame
+	if _, err := io.WriteString(tcOK, wsUpgrade); err != nil {
+		t.Fatal(err)
+	}
+	rWS, err := http.ReadResponse(brOK, &http.Request{Method: http.MethodGet})
+	if err != nil || rWS.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols, got resp=%v err=%v", rWS, err)
+	}
+	if rWS.Header.Get("Sec-WebSocket-Accept") != computeWebSocketAccept(validKey) {
+		t.Fatalf("unexpected Sec-WebSocket-Accept: %q", rWS.Header.Get("Sec-WebSocket-Accept"))
+	}
+
+	// Verify pipelined WS frame echoed back intact!
+	echoBuf := make([]byte, len(pipelinedFrame))
+	_ = tcOK.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(brOK, echoBuf); err != nil {
+		t.Fatalf("failed to read echoed pipelined WS frame: %v", err)
+	}
+	if string(echoBuf) != pipelinedFrame {
+		t.Fatalf("pipelined WS frame corrupted: got %q want %q", string(echoBuf), pipelinedFrame)
+	}
+
+	mu.Lock()
+	if gotAuth != "Bearer real-codex-oauth" || gotCookie != "" {
+		t.Fatalf("auth/cookie hygiene failed on wss://: auth=%q cookie=%q", gotAuth, gotCookie)
+	}
+	mu.Unlock()
+
+	// Live revocation: removing chatgpt.com from gatewayHosts severs the live WS tunnel immediately!
+	pol.Update(nil, nil, nil)
+	_ = tcOK.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var one [1]byte
+	if _, err := brOK.Read(one[:]); err == nil {
+		t.Fatal("expected live wss:// connection severed immediately on update_policy revocation")
+	}
+}
