@@ -1218,6 +1218,207 @@ func TestUpstreamResetWithoutResponseWithPausedUploadUnblocksPromptly(t *testing
 	}
 }
 
+func TestScopedTLSEarly413WhileClientActivelyUploadingCLAndChunked(t *testing.T) {
+	largeErrBody := `{"error":"` + strings.Repeat("Z", 256*1024) + `"}`
+
+	for _, tcMode := range []struct {
+		name    string
+		chunked bool
+	}{
+		{name: "content_length", chunked: false},
+		{name: "chunked", chunked: true},
+	} {
+		t.Run(tcMode.name, func(t *testing.T) {
+			var sawZeroChunkTerminator atomic.Bool
+			upLn, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upLn.Close()
+
+			upDone := make(chan struct{})
+			go func() {
+				defer close(upDone)
+				c, err := upLn.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" {
+						break
+					}
+				}
+				// Concurrently drain incoming upload bytes while immediately writing a 256 KiB early 413.
+				// For chunked uploads, assert that the broker NEVER synthesizes a final `0\r\n\r\n` chunk!
+				readDone := make(chan struct{})
+				go func() {
+					defer close(readDone)
+					var seen bytes.Buffer
+					buf := make([]byte, 4096)
+					for {
+						n, rerr := br.Read(buf)
+						if n > 0 {
+							seen.Write(buf[:n])
+							if bytes.Contains(seen.Bytes(), []byte("\r\n0\r\n\r\n")) {
+								sawZeroChunkTerminator.Store(true)
+							}
+						}
+						if rerr != nil {
+							return
+						}
+					}
+				}()
+
+				_, _ = fmt.Fprintf(c,
+					"HTTP/1.1 413 Request Entity Too Large\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+					len(largeErrBody), largeErrBody,
+				)
+				if tcpC, ok := c.(*net.TCPConn); ok {
+					_ = tcpC.CloseWrite()
+				}
+				_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+				<-readDone
+			}()
+
+			ca, err := containerbridge.NewEphemeralCA("thread-active-" + tcMode.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool := x509.NewCertPool()
+			pool.AppendCertsFromPEM(ca.CertPEM)
+
+			pol := NewEgressPolicy(nil, []string{"api.openai.com"}, nil)
+			proxy := &EgressProxy{
+				ThreadID:       "thread-active-" + tcMode.name,
+				Generation:     1,
+				CA:             ca,
+				Policy:         pol,
+				UpstreamClient: &http.Client{Transport: &http.Transport{}},
+				Authorize: func(_ context.Context, _ ProviderAuthRequest) (ProviderAuthResponse, error) {
+					return ProviderAuthResponse{
+						Allowed:         true,
+						UpstreamBaseURL: "http://" + upLn.Addr().String(),
+					}, nil
+				},
+			}
+
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			handlerDone := make(chan struct{})
+			go func() {
+				defer close(handlerDone)
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				proxy.HandleConn(context.Background(), c)
+			}()
+
+			c1, err := net.Dial("tcp4", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c1.Close()
+			_, _ = io.WriteString(c1, "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n")
+			br := bufio.NewReader(c1)
+			if line, err := br.ReadString('\n'); err != nil || !strings.Contains(line, "200") {
+				t.Fatalf("CONNECT failed: %q %v", line, err)
+			}
+			_, _ = br.ReadString('\n')
+			tc := tls.Client(&bufferedConn{Conn: c1, r: br}, &tls.Config{
+				ServerName: "api.openai.com",
+				RootCAs:    pool,
+			})
+			if err := tc.Handshake(); err != nil {
+				t.Fatal(err)
+			}
+			defer tc.Close()
+
+			stopUpload := make(chan struct{})
+			uploadDone := make(chan struct{})
+			if tcMode.chunked {
+				_, _ = io.WriteString(tc, "POST /v1/upload HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n")
+				go func() {
+					defer close(uploadDone)
+					chunk := "400\r\n" + strings.Repeat("C", 1024) + "\r\n"
+					for {
+						select {
+						case <-stopUpload:
+							return
+						default:
+							if _, err := io.WriteString(tc, chunk); err != nil {
+								return
+							}
+							time.Sleep(5 * time.Millisecond)
+						}
+					}
+				}()
+			} else {
+				const totalLen = 8 * 1024 * 1024
+				_, _ = fmt.Fprintf(tc, "POST /v1/upload HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: %d\r\n\r\n", totalLen)
+				go func() {
+					defer close(uploadDone)
+					chunk := bytes.Repeat([]byte("L"), 1024)
+					sent := 0
+					for sent < totalLen {
+						select {
+						case <-stopUpload:
+							return
+						default:
+							if _, err := tc.Write(chunk); err != nil {
+								return
+							}
+							sent += len(chunk)
+							time.Sleep(5 * time.Millisecond)
+						}
+					}
+				}()
+			}
+
+			_ = tc.SetReadDeadline(time.Now().Add(3 * time.Second))
+			resp, err := http.ReadResponse(bufio.NewReader(tc), &http.Request{Method: http.MethodPost})
+			if err != nil {
+				close(stopUpload)
+				t.Fatalf("reading early 413 response failed: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusRequestEntityTooLarge {
+				close(stopUpload)
+				t.Fatalf("expected 413, got %d", resp.StatusCode)
+			}
+			if !resp.Close {
+				close(stopUpload)
+				t.Fatal("expected Connection: close on active upload early 413")
+			}
+			gotBody, err := io.ReadAll(resp.Body)
+			close(stopUpload)
+			<-uploadDone
+			if err != nil {
+				t.Fatalf("reading 256 KiB early 413 body failed (truncated?): %v", err)
+			}
+			if string(gotBody) != largeErrBody {
+				t.Fatalf("early 413 body mismatch: got %d bytes, want %d bytes", len(gotBody), len(largeErrBody))
+			}
+
+			select {
+			case <-handlerDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("proxy handler hung after active upload early 413")
+			}
+			<-upDone
+			if tcMode.chunked && sawZeroChunkTerminator.Load() {
+				t.Fatal("broker emitted synthetic 0\\r\\n\\r\\n chunk terminator on aborted chunked upload!")
+			}
+		})
+	}
+}
+
 func TestEgressPolicyCrossCategoryTransitions(t *testing.T) {
 	pol := NewEgressPolicy([]string{"shared.example.com"}, []string{"gw.example.com"}, []string{"git.example.com"})
 

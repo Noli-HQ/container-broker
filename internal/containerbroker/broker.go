@@ -1391,10 +1391,15 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		}
 		f := execOutboundFrame{kind: kind, payload: payload}
 		if kind == containerbridge.ExecFrameSignal && len(queueFrames) > 0 {
-			// Prioritize signals ahead of backpressured stdin frames while keeping FIFO stdin order.
+			// Prioritize signals ahead of backpressured stdin frames while preserving FIFO order
+			// among queued signals (e.g., INT then TERM delivers INT then TERM).
+			insertAt := 0
+			for insertAt < len(queueFrames) && queueFrames[insertAt].kind == containerbridge.ExecFrameSignal {
+				insertAt++
+			}
 			queueFrames = append(queueFrames, execOutboundFrame{})
-			copy(queueFrames[1:], queueFrames[:len(queueFrames)-1])
-			queueFrames[0] = f
+			copy(queueFrames[insertAt+1:], queueFrames[insertAt:len(queueFrames)-1])
+			queueFrames[insertAt] = f
 		} else {
 			queueFrames = append(queueFrames, f)
 		}
@@ -1468,8 +1473,15 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 				return
 			}
 			_ = rawExec.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if aborted.Load() {
+				_ = rawExec.SetWriteDeadline(time.Now())
+				execWriteMu.Unlock()
+				return
+			}
 			err := containerbridge.WriteExecFrame(rawExec, f.kind, f.payload)
-			_ = rawExec.SetWriteDeadline(time.Time{})
+			if !aborted.Load() {
+				_ = rawExec.SetWriteDeadline(time.Time{})
+			}
 			execWriteMu.Unlock()
 			if err != nil {
 				if !gotExit.Load() {
@@ -1495,8 +1507,12 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 				ok, overflowed := enqueueFrame(kind, payload)
 				if !ok {
 					if overflowed {
-						_ = writeToStub(containerbridge.ExecFrameStderr, []byte("noli-container-broker: exec stdin queue exceeded 16 MiB; aborting exec\n"))
 						terminateExec(false)
+						stubWriteMu.Lock()
+						_ = conn.SetWriteDeadline(time.Now().Add(1 * time.Second))
+						_ = containerbridge.WriteExecFrame(conn, containerbridge.ExecFrameStderr, []byte("noli-container-broker: exec stdin queue exceeded 16 MiB; aborting exec\n"))
+						_ = conn.SetWriteDeadline(time.Time{})
+						stubWriteMu.Unlock()
 					}
 					return
 				}

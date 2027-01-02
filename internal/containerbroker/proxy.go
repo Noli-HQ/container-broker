@@ -1115,20 +1115,38 @@ type detachableBody struct {
 	inRead      bool
 	readDone    chan struct{}
 	sawEOF      bool
+	eofCh       chan struct{}
+	eofClosed   bool
 }
 
 func newDetachableBody(r io.Reader, conn net.Conn, idleReadTimeout time.Duration) *detachableBody {
 	if idleReadTimeout <= 0 {
 		idleReadTimeout = clientBodyIdleReadTimeout
 	}
-	return &detachableBody{r: r, conn: conn, idleReadTimeout: idleReadTimeout}
+	return &detachableBody{
+		r:               r,
+		conn:            conn,
+		idleReadTimeout: idleReadTimeout,
+		eofCh:           make(chan struct{}),
+	}
+}
+
+func (d *detachableBody) markEOFLocked() {
+	if !d.eofClosed {
+		d.eofClosed = true
+		close(d.eofCh)
+	}
 }
 
 func (d *detachableBody) Read(p []byte) (int, error) {
 	d.mu.Lock()
 	if d.detached {
+		sawEOF := d.sawEOF
 		d.mu.Unlock()
-		return 0, io.EOF
+		if sawEOF {
+			return 0, io.EOF
+		}
+		return 0, io.ErrUnexpectedEOF
 	}
 	d.inRead = true
 	doneCh := make(chan struct{})
@@ -1143,6 +1161,7 @@ func (d *detachableBody) Read(p []byte) (int, error) {
 	d.mu.Lock()
 	if errors.Is(err, io.EOF) {
 		d.sawEOF = true
+		d.markEOFLocked()
 		if d.conn != nil && !d.interrupted {
 			_ = d.conn.SetReadDeadline(time.Time{})
 		}
@@ -1151,10 +1170,14 @@ func (d *detachableBody) Read(p []byte) (int, error) {
 	d.readDone = nil
 	close(doneCh)
 	detached := d.detached
+	interrupted := d.interrupted
+	sawEOF := d.sawEOF
 	d.mu.Unlock()
 
-	if detached && err != nil {
-		return n, io.EOF
+	// Never turn an aborted/interrupted partial read into io.EOF: Go's transferWriter would emit
+	// a synthetic `0\r\n\r\n` terminator for an aborted chunked upload.
+	if (detached || interrupted) && !sawEOF {
+		return n, io.ErrUnexpectedEOF
 	}
 	return n, err
 }
@@ -1162,6 +1185,7 @@ func (d *detachableBody) Read(p []byte) (int, error) {
 func (d *detachableBody) Close() error {
 	d.mu.Lock()
 	d.detached = true
+	d.markEOFLocked()
 	if d.inRead && !d.sawEOF {
 		d.interrupted = true
 		if d.conn != nil {
@@ -1172,14 +1196,15 @@ func (d *detachableBody) Close() error {
 	return nil
 }
 
-// WaitQuick checks whether any active Read finishes within grace WITHOUT interrupting writeLoop
+// WaitQuick checks whether the body reaches EOF/detached within grace WITHOUT interrupting writeLoop
 // (preserving the upstream connection while streaming a large early 401/413 response body).
-// If no Read is still blocked after grace, it detaches cleanly so keep-alive draining can proceed.
+// Only detaches and returns stillReading=false when (d.sawEOF || d.detached) && !d.inRead; if the
+// client is still uploading or paused, it returns (true, d.interrupted) without setting d.detached.
 func (d *detachableBody) WaitQuick(grace time.Duration) (stillReading bool, interrupted bool) {
 	d.mu.Lock()
-	doneCh := d.readDone
-	if doneCh == nil {
+	if (d.sawEOF || d.detached) && !d.inRead {
 		d.detached = true
+		d.markEOFLocked()
 		interrupted = d.interrupted
 		if d.conn != nil && !interrupted {
 			_ = d.conn.SetReadDeadline(time.Time{})
@@ -1187,32 +1212,66 @@ func (d *detachableBody) WaitQuick(grace time.Duration) (stillReading bool, inte
 		d.mu.Unlock()
 		return false, interrupted
 	}
+	eofCh := d.eofCh
 	d.mu.Unlock()
 
 	if grace > 0 {
 		timer := time.NewTimer(grace)
 		select {
-		case <-doneCh:
+		case <-eofCh:
 			timer.Stop()
 		case <-timer.C:
-			return true, false
+			d.mu.Lock()
+			interrupted = d.interrupted
+			done := (d.sawEOF || d.detached) && !d.inRead
+			if done {
+				d.detached = true
+				d.markEOFLocked()
+				if d.conn != nil && !interrupted {
+					_ = d.conn.SetReadDeadline(time.Time{})
+				}
+			}
+			d.mu.Unlock()
+			return !done, interrupted
 		}
-	} else {
-		return true, false
 	}
 
 	d.mu.Lock()
-	if d.inRead {
+	if (d.sawEOF || d.detached) && !d.inRead {
+		d.detached = true
+		d.markEOFLocked()
+		interrupted = d.interrupted
+		if d.conn != nil && !interrupted {
+			_ = d.conn.SetReadDeadline(time.Time{})
+		}
 		d.mu.Unlock()
-		return true, false
+		return false, interrupted
 	}
-	d.detached = true
+	doneCh := d.readDone
 	interrupted = d.interrupted
-	if d.conn != nil && !interrupted {
-		_ = d.conn.SetReadDeadline(time.Time{})
-	}
 	d.mu.Unlock()
-	return false, interrupted
+
+	if doneCh != nil && grace > 0 {
+		timer := time.NewTimer(grace)
+		select {
+		case <-doneCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+		d.mu.Lock()
+		interrupted = d.interrupted
+		if (d.sawEOF || d.detached) && !d.inRead {
+			d.detached = true
+			d.markEOFLocked()
+			if d.conn != nil && !interrupted {
+				_ = d.conn.SetReadDeadline(time.Time{})
+			}
+			d.mu.Unlock()
+			return false, interrupted
+		}
+		d.mu.Unlock()
+	}
+	return true, interrupted
 }
 
 // Detach stops future Transport reads, interrupts any blocked in-flight Read immediately via
@@ -1220,6 +1279,7 @@ func (d *detachableBody) WaitQuick(grace time.Duration) (stillReading bool, inte
 func (d *detachableBody) Detach() {
 	d.mu.Lock()
 	d.detached = true
+	d.markEOFLocked()
 	doneCh := d.readDone
 	if d.inRead && !d.sawEOF {
 		d.interrupted = true
