@@ -396,3 +396,43 @@ func TestConfinedRootRequiredZeroAndEmptyJSONFields(t *testing.T) {
 		}
 	}
 }
+
+func TestParseRootSpecAllowlist(t *testing.T) {
+	valid := []struct {
+		spec     string
+		wantName string
+		wantDir  string
+	}{
+		{"workspace=/workspace", "workspace", "/workspace"},
+		{"home=/noli/home", "home", "/noli/home"},
+		{"antigravity=/noli/antigravity-home", "antigravity", "/noli/antigravity-home"},
+	}
+	for _, tc := range valid {
+		name, dir, err := ParseRootSpec(tc.spec)
+		if err != nil {
+			t.Fatalf("ParseRootSpec(%q) failed: %v", tc.spec, err)
+		}
+		if name != tc.wantName || dir != tc.wantDir {
+			t.Fatalf("ParseRootSpec(%q) = (%q, %q), want (%q, %q)", tc.spec, name, dir, tc.wantName, tc.wantDir)
+		}
+	}
+
+	invalid := []string{
+		"root=/",
+		"etc=/etc",
+		"tmp=/tmp",
+		"bad=/workspace/../etc",
+		"bad=/noli/antigravity-home/",
+		"bad=/noli/antigravity-home-other",
+		"bad=workspace",
+		"BAD=/workspace",
+		"=/workspace",
+		"workspace=",
+		"missing-equals",
+	}
+	for _, spec := range invalid {
+		if name, dir, err := ParseRootSpec(spec); err == nil {
+			t.Errorf("ParseRootSpec(%q) unexpectedly accepted (%q, %q)", spec, name, dir)
+		}
+	}
+}

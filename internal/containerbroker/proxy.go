@@ -1735,6 +1735,24 @@ func callIngressAuth[Req any, Resp any](
 	return out, resp.StatusCode, rawStr, nil
 }
 
+// parseIngressDenyReason extracts the JSON deny_reason field from a non-200 ContainerIngress
+// response body, falling back to the trimmed raw body if it is not valid JSON or deny_reason is empty.
+func parseIngressDenyReason(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var body struct {
+		DenyReason string `json:"deny_reason"`
+	}
+	if json.Unmarshal([]byte(trimmed), &body) == nil {
+		if reason := strings.TrimSpace(body.DenyReason); reason != "" {
+			return reason
+		}
+	}
+	return trimmed
+}
+
 // AuthorizeViaIngress sends a ProviderAuthRequest over Node's owner-only ContainerIngress Unix socket.
 func AuthorizeViaIngress(ingressSocket string) func(context.Context, ProviderAuthRequest) (ProviderAuthResponse, error) {
 	return func(ctx context.Context, reqBody ProviderAuthRequest) (ProviderAuthResponse, error) {
@@ -1756,7 +1774,7 @@ func AuthorizeViaIngress(ingressSocket string) func(context.Context, ProviderAut
 			return ProviderAuthResponse{
 				Allowed:    false,
 				DenyStatus: status,
-				DenyReason: rawErr,
+				DenyReason: parseIngressDenyReason(rawErr),
 			}, nil
 		}
 		return out, nil

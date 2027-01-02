@@ -774,3 +774,122 @@ func (r *chunkThenErrReader) Read(p []byte) (int, error) {
 	}
 	return 0, r.err
 }
+
+func TestAuthorizeGitViaIngressNon200DenyReason(t *testing.T) {
+	ingress := filepath.Join(shortSocketTempDir(t, "noli-git-auth-*"), "ingress.sock")
+	ln, err := listenOwnerOnlySocket(ingress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	replies := make(chan string, 1)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			br := bufio.NewReader(conn)
+			var pref containerbridge.IngressPreface
+			_ = containerbridge.ReadJSONLine(br, 8192, &pref)
+			if req, rerr := http.ReadRequest(br); rerr == nil {
+				_, _ = io.Copy(io.Discard, req.Body)
+				_ = req.Body.Close()
+			}
+			_, _ = io.WriteString(conn, <-replies)
+			_ = conn.Close()
+		}
+	}()
+
+	reply := func(status int, body string) string {
+		return fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			status, http.StatusText(status), len(body), body)
+	}
+
+	auth := AuthorizeGitViaIngress(ingress)
+	req := GitAuthRequest{
+		ThreadID:    "t-git-auth",
+		Generation:  3,
+		Confinement: "container",
+		Host:        "github.com",
+		RepoPath:    "org/repo",
+		Service:     "git-receive-pack",
+		IsPush:      true,
+	}
+
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantReason string
+	}{
+		{
+			name:       "403 JSON deny_reason",
+			status:     http.StatusForbidden,
+			body:       `{"allowed":false,"deny_status":403,"deny_reason":"push to protected branch denied"}`,
+			wantReason: "push to protected branch denied",
+		},
+		{
+			name:       "400 JSON deny_reason",
+			status:     http.StatusBadRequest,
+			body:       `{"allowed":false,"deny_status":400,"deny_reason":"invalid repository path"}`,
+			wantReason: "invalid repository path",
+		},
+		{
+			name:       "502 JSON deny_reason",
+			status:     http.StatusBadGateway,
+			body:       `{"allowed":false,"deny_status":502,"deny_reason":"git token mint failed"}`,
+			wantReason: "git token mint failed",
+		},
+		{
+			name:       "403 contradictory allowed:true still refused",
+			status:     http.StatusForbidden,
+			body:       `{"allowed":true,"deny_status":403,"deny_reason":"stale generation","inject_headers":{"Authorization":"Basic leaked"}}`,
+			wantReason: "stale generation",
+		},
+		{
+			name:       "502 non-JSON plain text fallback",
+			status:     http.StatusBadGateway,
+			body:       "  git auth backend unavailable \n",
+			wantReason: "git auth backend unavailable",
+		},
+		{
+			name:       "403 JSON empty deny_reason falls back to trimmed body",
+			status:     http.StatusForbidden,
+			body:       `{"allowed":false,"deny_reason":""}`,
+			wantReason: `{"allowed":false,"deny_reason":""}`,
+		},
+		{
+			name:       "403 empty body",
+			status:     http.StatusForbidden,
+			body:       "",
+			wantReason: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			replies <- reply(tc.status, tc.body)
+			got, err := auth(context.Background(), req)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.Allowed {
+				t.Fatalf("non-200 reply must never allow: %+v", got)
+			}
+			if got.DenyStatus != tc.status || got.DenyReason != tc.wantReason {
+				t.Fatalf("got status=%d reason=%q, want status=%d reason=%q", got.DenyStatus, got.DenyReason, tc.status, tc.wantReason)
+			}
+			if len(got.InjectHeaders) != 0 {
+				t.Fatalf("non-200 reply must not populate InjectHeaders: %+v", got.InjectHeaders)
+			}
+		})
+	}
+
+	// 200 OK still unmarshals normally.
+	replies <- reply(http.StatusOK, `{"allowed":true,"push_id":"push-42","upstream_base_url":"https://github.com"}`)
+	gotOK, err := auth(context.Background(), req)
+	if err != nil || !gotOK.Allowed || gotOK.PushID != "push-42" || gotOK.UpstreamBaseURL != "https://github.com" {
+		t.Fatalf("unexpected 200 response: %+v err=%v", gotOK, err)
+	}
+}

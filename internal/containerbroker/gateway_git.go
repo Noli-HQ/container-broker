@@ -101,7 +101,7 @@ func AuthorizeGitViaIngress(ingressSocket string) func(context.Context, GitAuthR
 			return GitAuthResponse{
 				Allowed:    false,
 				DenyStatus: status,
-				DenyReason: rawErr,
+				DenyReason: parseIngressDenyReason(rawErr),
 			}, nil
 		}
 		return out, nil
