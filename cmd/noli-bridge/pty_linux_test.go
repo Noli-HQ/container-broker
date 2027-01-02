@@ -29,6 +29,7 @@ func TestRunFramedExecLinuxPTYResizeSignalAndCleanup(t *testing.T) {
 			true,
 			80,
 			24,
+			false,
 			inR,
 			outW,
 			defaultMaxQueuedStdinBytes,
@@ -114,7 +115,7 @@ func TestRunFramedExecLinuxPTYCtrlCDisconnectAndSurvivingChildCleanup(t *testing
 	go func() {
 		done <- runFramedExecIOOpts(
 			[]string{"/bin/sh", "-c", "echo READY; exec sleep 30"},
-			true, 80, 24, inR, outW,
+			true, 80, 24, false, inR, outW,
 			defaultMaxQueuedStdinBytes, defaultDrainIdleTimeout, defaultWriteWedgeTimeout, defaultMaxPostExitDrainBytes,
 		)
 		_ = outW.Close()
@@ -179,7 +180,7 @@ func TestRunFramedExecLinuxPTYCtrlCDisconnectAndSurvivingChildCleanup(t *testing
 	go func() {
 		done1b <- runFramedExecIOOpts(
 			[]string{"/bin/sh", "-c", "echo READY_RAW; exec sleep 30"},
-			true, 80, 24, inR1b, outW1b,
+			true, 80, 24, false, inR1b, outW1b,
 			defaultMaxQueuedStdinBytes, defaultDrainIdleTimeout, defaultWriteWedgeTimeout, defaultMaxPostExitDrainBytes,
 		)
 		_ = outW1b.Close()
@@ -233,7 +234,7 @@ func TestRunFramedExecLinuxPTYCtrlCDisconnectAndSurvivingChildCleanup(t *testing
 	go func() {
 		done2 <- runFramedExecIOOpts(
 			[]string{"/bin/sh", "-c", "(sleep 30) & echo $! > " + pidFile + "; echo SPAWNED; sleep 30"},
-			true, 80, 24, inR2, outW2,
+			true, 80, 24, false, inR2, outW2,
 			defaultMaxQueuedStdinBytes, defaultDrainIdleTimeout, defaultWriteWedgeTimeout, defaultMaxPostExitDrainBytes,
 		)
 		_ = outW2.Close()
@@ -322,7 +323,7 @@ func TestRunFramedExecLinuxPTYCtrlCDisconnectAndSurvivingChildCleanup(t *testing
 	go func() {
 		done3 <- runFramedExecIOOpts(
 			[]string{"/bin/sh", "-c", "(trap '' HUP TERM; exec sleep 30) </dev/null >/dev/null 2>&1 & echo $! > " + pidFile3 + "; exit 0"},
-			true, 80, 24, inR3, outW3,
+			true, 80, 24, false, inR3, outW3,
 			defaultMaxQueuedStdinBytes, defaultDrainIdleTimeout, defaultWriteWedgeTimeout, defaultMaxPostExitDrainBytes,
 		)
 		_ = outW3.Close()

@@ -54,6 +54,12 @@ func isReservedContainerPort(port int) bool {
 		port == containerbridge.DefaultGatewayPort
 }
 
+// isRestrictedReservedPort reports ports a Mesh peer or another container may never reach. It adds
+// the harness API, which only Node's own control socket may dial.
+func isRestrictedReservedPort(port int) bool {
+	return port == 0 || port == containerbridge.OpenCodeLocalPort || isReservedContainerPort(port)
+}
+
 func previewSlug(threadID string) string {
 	sum := sha256.Sum256([]byte(threadID))
 	return hex.EncodeToString(sum[:])[:24]
@@ -91,6 +97,7 @@ func (b *Broker) openDialLocalStream(
 	ctx context.Context,
 	ac *attachedContainer,
 	containerPort int,
+	framed bool,
 ) (*yamux.Stream, *bufio.Reader, containerbridge.DialLocalResult, func(), string, error) {
 	if containerPort < 1 || containerPort > 65535 {
 		return nil, nil, containerbridge.DialLocalResult{}, nil, "invalid_port", fmt.Errorf("invalid port %d", containerPort)
@@ -131,11 +138,19 @@ func (b *Broker) openDialLocalStream(
 		deadline = d
 	}
 	_ = st.SetDeadline(deadline)
+	// A revoked caller must not hold the dial open for its full timeout.
+	interrupted := make(chan struct{})
+	stopInterrupt := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		_ = st.SetDeadline(time.Unix(1, 0))
+	})
 
 	if err := containerbridge.WriteStreamHeader(st, containerbridge.StreamHeader{
 		Kind:       containerbridge.StreamKindDialLocal,
 		TargetPort: containerPort,
+		Framed:     framed,
 	}); err != nil {
+		stopInterrupt()
 		_ = st.Close()
 		release()
 		return nil, nil, containerbridge.DialLocalResult{}, nil, "dial_failed", err
@@ -143,7 +158,14 @@ func (b *Broker) openDialLocalStream(
 
 	stBR := bufio.NewReaderSize(st, 32*1024)
 	var res containerbridge.DialLocalResult
-	if err := containerbridge.ReadJSONLine(stBR, 16*1024, &res); err != nil {
+	err = containerbridge.ReadJSONLine(stBR, 16*1024, &res)
+	if !stopInterrupt() {
+		<-interrupted
+		if err == nil {
+			err = context.Cause(ctx)
+		}
+	}
+	if err != nil {
 		_ = st.SetReadDeadline(time.Now())
 		_ = st.Close()
 		release()
@@ -181,7 +203,7 @@ func (b *Broker) handleDialLocal(ctx context.Context, conn net.Conn, br *bufio.R
 	if ac.ctx != nil {
 		dialCtx = ac.ctx
 	}
-	st, stBR, _, release, code, err := b.openDialLocalStream(dialCtx, ac, req.Port)
+	st, stBR, _, release, code, err := b.openDialLocalStream(dialCtx, ac, req.Port, false)
 	if err != nil {
 		_ = containerbridge.WriteJSONLine(conn, ControlResponse{OK: false, ErrorCode: code, Error: err.Error()})
 		return
@@ -406,7 +428,7 @@ func (b *Broker) handlePreviewConn(ac *attachedContainer, binding *previewBindin
 	if ac.ctx != nil {
 		dialCtx = ac.ctx
 	}
-	st, stBR, _, release, _, err := b.openDialLocalStream(dialCtx, ac, binding.containerPort)
+	st, stBR, _, release, _, err := b.openDialLocalStream(dialCtx, ac, binding.containerPort, false)
 	if err != nil {
 		_ = writePlainHTTPResponse(clientConn, 502, "Bad Gateway", "container preview server unreachable")
 		return

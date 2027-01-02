@@ -10,6 +10,8 @@ import (
 	"maps"
 	"net"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +34,11 @@ const (
 	defaultExecFrameWriteTimeout        = 15 * time.Second
 	defaultBulkBackoffBase              = 100 * time.Millisecond
 	maxBulkBackoff                      = 5 * time.Second
+
+	// Flow-controlled exec: how much stdin may sit in the bridge, and in the broker, unconsumed.
+	execStdinWindowBytes    = 4 * 1024 * 1024
+	execStdinHighWaterBytes = 1024 * 1024
+	execClientProbeInterval = 2 * time.Second
 )
 
 // ControlRequest is the single JSON line sent by Node or `noli-container-broker exec-stdio`
@@ -64,6 +71,16 @@ type ControlRequest struct {
 
 	// For dial_local / preview_bind / preview_unbind:
 	Port int `json:"port,omitempty"`
+
+	// For c2c_bind / c2c_unbind. Generations are pointers so an omitted one is never read as 0.
+	GrantID          string `json:"grant_id,omitempty"`
+	Mode             string `json:"mode,omitempty"`
+	SourceThreadID   string `json:"source_thread_id,omitempty"`
+	SourceGeneration *int64 `json:"source_generation,omitempty"`
+	TargetThreadID   string `json:"target_thread_id,omitempty"`
+	TargetGeneration *int64 `json:"target_generation,omitempty"`
+	TargetPort       int    `json:"target_port,omitempty"`
+	MeshC2CEndpoint  string `json:"mesh_c2c_endpoint,omitempty"`
 
 	// For fs_stat / fs_readdir / fs_read / fs_tail:
 	Root          string  `json:"root,omitempty"`
@@ -102,17 +119,29 @@ type ControlResponse struct {
 	Containers        []ContainerStateInfo `json:"containers,omitempty"`
 	Preview           *PreviewBindingInfo  `json:"preview,omitempty"`
 	Previews          []PreviewBindingInfo `json:"previews,omitempty"`
+	ListenPort        int                  `json:"listen_port,omitempty"`
 }
 
+// brokerCapabilitiesMap reports broker features. Once a bridge is attached (bridgeCaps != nil) the
+// features that need its help reflect what that bridge advertised, since a container can outlive
+// the broker version that created it.
 func brokerCapabilitiesMap(bridgeCaps []string) map[string]bool {
 	caps := map[string]bool{
-		"spec_stdin":    true,
-		"blocked_watch": true,
-		"fs_serve":      true,
-		"pty_inband":    true,
-		"gateway_git":   true,
-		"dial_local":    true,
-		"wss_upgrade":   true,
+		"spec_stdin":           true,
+		"blocked_watch":        true,
+		"fs_serve":             true,
+		"pty_inband":           true,
+		"gateway_git":          true,
+		"gateway_model":        true,
+		"dial_local":           true,
+		"wss_upgrade":          true,
+		"restricted_mesh":      true,
+		containerbridge.CapC2C: true,
+	}
+	if bridgeCaps != nil {
+		caps[containerbridge.CapC2C] = false
+		caps["restricted_mesh"] = slices.Contains(bridgeCaps, containerbridge.CapDialLocalFramed) &&
+			slices.Contains(bridgeCaps, containerbridge.CapExecFlowControl)
 	}
 	for _, c := range bridgeCaps {
 		if c != "" {
@@ -175,7 +204,12 @@ type attachedContainer struct {
 	egressActive      atomic.Int64
 	gatewayActive     atomic.Int64
 	dialLocalActive   atomic.Int64
-	activeWake        chan struct{}
+	c2cInboundActive  atomic.Int64
+	// Shares of the limits above that restricted Mesh and C2C callers may use, so a peer can never
+	// starve Node's own dials or exhaust the container's process limit.
+	restrictedDialActive atomic.Int64
+	restrictedExecActive atomic.Int64
+	activeWake           chan struct{}
 
 	// Lazy single-flight fs-serve state.
 	fsMu                sync.Mutex
@@ -195,6 +229,17 @@ type attachedContainer struct {
 	previewMu          sync.Mutex
 	previews           map[int]*previewBinding
 	previewHeadPending atomic.Int64
+}
+
+func (ac *attachedContainer) hasBridgeCapability(name string) bool {
+	return slices.Contains(ac.capabilities, name)
+}
+
+func (ac *attachedContainer) context() context.Context {
+	if ac.ctx != nil {
+		return ac.ctx
+	}
+	return context.Background()
 }
 
 func (ac *attachedContainer) notifyActive() {
@@ -257,12 +302,14 @@ type Broker struct {
 	Version             string
 	ControlSocket       string
 	IngressSocket       string
+	RestrictedSocket    string // optional owner-only Mesh-facing endpoint (restricted_ipc.go)
 	Docker              *DockerClient
 	Dialer              *net.Dialer
 	PrivateDialer       *net.Dialer
 	Authorize           func(context.Context, ProviderAuthRequest) (ProviderAuthResponse, error)
 	AuthorizeGit        func(context.Context, GitAuthRequest) (GitAuthResponse, error)
 	ReportGitPushResult func(context.Context, GitPushResultRequest) error
+	AuthorizeModel      func(context.Context, ModelAuthRequest) (ModelAuthResponse, error)
 	FSIdleTTL           time.Duration
 
 	// Test hooks to override fs-serve spawning/cleanup and bulk recovery backoff without real Docker.
@@ -276,6 +323,8 @@ type Broker struct {
 	mu          sync.RWMutex
 	preparedCAs map[string]preparedCAEntry    // key: threadID (latest generation only)
 	containers  map[string]*attachedContainer // key: threadID
+
+	c2c c2cRegistry
 }
 
 func NewBroker(version, controlSocket, ingressSocket, dockerEndpoint string) *Broker {
@@ -289,6 +338,7 @@ func NewBroker(version, controlSocket, ingressSocket, dockerEndpoint string) *Br
 		Authorize:           AuthorizeViaIngress(ingressSocket),
 		AuthorizeGit:        AuthorizeGitViaIngress(ingressSocket),
 		ReportGitPushResult: ReportGitPushResultViaIngress(ingressSocket),
+		AuthorizeModel:      AuthorizeModelViaIngress(ingressSocket),
 		FSIdleTTL:           defaultFSIdleTTL,
 		preparedCAs:         make(map[string]preparedCAEntry),
 		containers:          make(map[string]*attachedContainer),
@@ -371,7 +421,8 @@ func DialControlSocket(ctx context.Context, socketPath string) (net.Conn, error)
 	return dialUnixSocket(ctx, socketPath)
 }
 
-// Serve listens on the owner-only control socket until ctx is cancelled.
+// Serve listens on the owner-only control socket, and on the restricted Mesh-facing endpoint when one
+// is configured, until ctx is cancelled.
 func (b *Broker) Serve(ctx context.Context) error {
 	ln, err := listenOwnerOnlySocket(b.ControlSocket)
 	if err != nil {
@@ -383,11 +434,33 @@ func (b *Broker) Serve(ctx context.Context) error {
 		b.CloseAll()
 	}()
 
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	failed := make(chan error, 2)
 
+	if b.RestrictedSocket != "" {
+		for _, other := range []string{b.ControlSocket, b.IngressSocket} {
+			if other != "" && filepath.Clean(other) == filepath.Clean(b.RestrictedSocket) {
+				return errors.New("restricted socket must differ from the control and ingress sockets")
+			}
+		}
+		restricted, err := listenRestrictedSocket(b.RestrictedSocket)
+		if err != nil {
+			return fmt.Errorf("listen restricted socket: %w", err)
+		}
+		defer func() {
+			_ = restricted.Close()
+			_ = os.Remove(b.RestrictedSocket)
+		}()
+		go func() { failed <- acceptUntilDone(ctx, restricted, b.newRestrictedServer().serveConn) }()
+	}
+	go func() { failed <- acceptUntilDone(ctx, ln, b.handleControlConn) }()
+	return <-failed
+}
+
+func acceptUntilDone(ctx context.Context, ln net.Listener, handle func(context.Context, net.Conn)) error {
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stop()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -396,7 +469,7 @@ func (b *Broker) Serve(ctx context.Context) error {
 			}
 			return err
 		}
-		go b.handleControlConn(ctx, conn)
+		go handle(ctx, conn)
 	}
 }
 
@@ -410,6 +483,7 @@ func (b *Broker) CloseAll() {
 	b.preparedCAs = make(map[string]preparedCAEntry)
 	b.mu.Unlock()
 	for _, ac := range all {
+		b.closeC2CForContainer(ac)
 		ac.close()
 	}
 }
@@ -457,6 +531,10 @@ func (b *Broker) handleControlConn(ctx context.Context, conn net.Conn) {
 		b.handleExecStdio(ctx, conn, br, req)
 	case "dial_local":
 		b.handleDialLocal(ctx, conn, br, req)
+	case "c2c_bind":
+		_ = containerbridge.WriteJSONLine(conn, b.handleC2CBind(ctx, req))
+	case "c2c_unbind":
+		_ = containerbridge.WriteJSONLine(conn, b.handleC2CUnbind(req))
 	case "preview_bind":
 		resp := b.handlePreviewBind(ctx, req)
 		_ = containerbridge.WriteJSONLine(conn, resp)
@@ -664,6 +742,7 @@ func (b *Broker) handleAttach(parentCtx context.Context, req ControlRequest) Con
 		PrivateDialer:       b.PrivateDialer,
 		AuthorizeGit:        b.AuthorizeGit,
 		ReportGitPushResult: b.ReportGitPushResult,
+		AuthorizeModel:      b.AuthorizeModel,
 		OnBlockedHost:       blocked.Record,
 	}
 	caps := bulkHello.Capabilities
@@ -679,7 +758,7 @@ func (b *Broker) handleAttach(parentCtx context.Context, req ControlRequest) Con
 		bridgeUID:         bridgeUID,
 		harnessUser:       req.HarnessUser,
 		fsRoots:           fsRoots,
-		capabilities:      append([]string(nil), caps...),
+		capabilities:      append([]string{}, caps...),
 		ca:                ca,
 		policy:            policy,
 		proxy:             proxy,
@@ -1013,6 +1092,7 @@ func (b *Broker) serveLane(laneCtx context.Context, ac *attachedContainer, sess 
 				prevCancel()
 			}
 			ac.closePreviewBindings()
+			b.closeC2CFromSource(ac)
 			if ac.policy != nil {
 				ac.policy.CloseAll()
 			}
@@ -1102,6 +1182,14 @@ func (b *Broker) serveLane(laneCtx context.Context, ac *attachedContainer, sess 
 				if ac.gateway != nil {
 					ac.gateway.HandleConn(laneCtx, st)
 				}
+			case containerbridge.StreamKindC2C:
+				if ac.c2cInboundActive.Add(1) > containerbridge.MaxC2CStreams {
+					ac.c2cInboundActive.Add(-1)
+					containerbridge.AbortConn(st)
+					return
+				}
+				defer ac.c2cInboundActive.Add(-1)
+				b.handleC2CStream(laneCtx, ac, st, hdr.ListenerID)
 			case containerbridge.StreamKindPing:
 				_, _ = st.Write([]byte("pong"))
 			case containerbridge.StreamKindDialLocal:
@@ -1204,6 +1292,7 @@ func (b *Broker) detachActive(threadID string) {
 	if existing != nil {
 		bulkExecID := existing.getBulkExecID()
 		fsExecID := existing.getFSExecID()
+		b.closeC2CForContainer(existing)
 		existing.close()
 		b.waitExecExit(existing.controlExecID)
 		b.waitExecExit(bulkExecID)
@@ -1272,59 +1361,82 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		return
 	}
 
-	var wrappedCmd []string
 	if req.TTY {
-		cols := req.Cols
-		rows := req.Rows
-		if cols == 0 {
-			cols = 80
+		if req.Cols == 0 {
+			req.Cols = 80
 		}
-		if rows == 0 {
-			rows = 24
+		if req.Rows == 0 {
+			req.Rows = 24
 		}
-		if _, _, err := containerbridge.ValidatePTYSize(cols, rows); err != nil {
+		if _, _, err := containerbridge.ValidatePTYSize(req.Cols, req.Rows); err != nil {
 			_ = containerbridge.WriteJSONLine(conn, ControlResponse{OK: false, ErrorCode: "invalid_pty_size", Error: err.Error()})
 			return
 		}
-		wrappedCmd = make([]string, 0, len(req.Cmd)+8)
-		wrappedCmd = append(wrappedCmd,
-			"/noli/bin/noli-bridge", "run",
-			"--tty",
-			"--cols", strconv.Itoa(cols),
-			"--rows", strconv.Itoa(rows),
-			"--",
-		)
-		wrappedCmd = append(wrappedCmd, req.Cmd...)
-	} else {
-		wrappedCmd = make([]string, 0, len(req.Cmd)+3)
-		wrappedCmd = append(wrappedCmd, "/noli/bin/noli-bridge", "run", "--")
-		wrappedCmd = append(wrappedCmd, req.Cmd...)
 	}
 
 	execCtx := ctx
 	if ac.ctx != nil {
 		execCtx = ac.ctx
 	}
+	spec := execSpec{user: execUser, workingDir: req.WorkingDir, env: req.Env, cmd: req.Cmd, tty: req.TTY, cols: req.Cols, rows: req.Rows}
+	execID, rawExec, execBR, err := b.startExec(execCtx, ac, spec)
+	if err != nil {
+		_ = containerbridge.WriteJSONLine(conn, ControlResponse{OK: false, Error: err.Error()})
+		return
+	}
+	b.relayExec(execCtx, conn, br, execID, rawExec, execBR, spec)
+}
 
-	execID, err := b.Docker.ExecCreate(execCtx, ac.containerID, ExecCreateConfig{
+// execSpec is a validated in-container command.
+type execSpec struct {
+	user       string
+	workingDir string
+	env        []string
+	cmd        []string
+	tty        bool
+	cols, rows int
+	// flowControl holds back client stdin until the command consumes it, and lets the client pause
+	// reading output. Without it, stdin past 16 MiB unread and output stalled for 15s abort the exec.
+	flowControl bool
+}
+
+func (b *Broker) startExec(ctx context.Context, ac *attachedContainer, spec execSpec) (string, net.Conn, *bufio.Reader, error) {
+	cmd := []string{"/noli/bin/noli-bridge", "run"}
+	if spec.tty {
+		cmd = append(cmd, "--tty", "--cols", strconv.Itoa(spec.cols), "--rows", strconv.Itoa(spec.rows))
+	}
+	if spec.flowControl {
+		cmd = append(cmd, "--flow-control")
+	}
+	cmd = append(append(cmd, "--"), spec.cmd...)
+	execID, err := b.Docker.ExecCreate(ctx, ac.containerID, ExecCreateConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
 		Tty:          false,
-		User:         execUser,
-		WorkingDir:   req.WorkingDir,
-		Env:          req.Env,
-		Cmd:          wrappedCmd,
+		User:         spec.user,
+		WorkingDir:   spec.workingDir,
+		Env:          spec.env,
+		Cmd:          cmd,
 	})
 	if err != nil {
-		_ = containerbridge.WriteJSONLine(conn, ControlResponse{OK: false, Error: err.Error()})
-		return
+		return "", nil, nil, err
 	}
-	rawExec, execBR, err := b.Docker.ExecStartHijack(execCtx, execID)
-	if err != nil {
-		_ = containerbridge.WriteJSONLine(conn, ControlResponse{OK: false, Error: err.Error()})
-		return
-	}
+	rawExec, execBR, err := b.Docker.ExecStartHijack(ctx, execID)
+	return execID, rawExec, execBR, err
+}
+
+// relayExec confirms a started exec to the client and relays binary frames until it exits, the
+// client disconnects, or execCtx ends. It owns rawExec.
+func (b *Broker) relayExec(
+	execCtx context.Context,
+	conn net.Conn,
+	br *bufio.Reader,
+	execID string,
+	rawExec net.Conn,
+	execBR *bufio.Reader,
+	spec execSpec,
+) {
 	defer rawExec.Close()
 
 	if err := containerbridge.WriteJSONLine(conn, ControlResponse{OK: true}); err != nil {
@@ -1368,6 +1480,7 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		queueFrames []execOutboundFrame
 		queueBytes  int
 		queueClosed bool
+		unacked     int // stdin bytes sent to the bridge that the command has not consumed yet
 	)
 	closeQueue := func() {
 		queueMu.Lock()
@@ -1426,7 +1539,7 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 	var aborted atomic.Bool
 	var gotExit atomic.Bool
 	terminateSig := "TERM"
-	if req.TTY {
+	if spec.tty {
 		terminateSig = "HUP"
 	}
 	terminateExec := func(closeClient bool) {
@@ -1460,17 +1573,32 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		defer close(writerDone)
 		for {
 			queueMu.Lock()
-			for len(queueFrames) == 0 && !queueClosed {
+			// A signal is always queued ahead of stdin, so it still goes out while stdin is held back.
+			sendable := func() bool {
+				if len(queueFrames) == 0 {
+					return false
+				}
+				f := queueFrames[0]
+				return !spec.flowControl || f.kind != containerbridge.ExecFrameStdin ||
+					unacked == 0 || unacked+len(f.payload) <= execStdinWindowBytes
+			}
+			for !sendable() && !queueClosed {
 				queueCond.Wait()
 			}
-			if len(queueFrames) == 0 && queueClosed {
+			if len(queueFrames) == 0 {
 				queueMu.Unlock()
 				return
 			}
 			f := queueFrames[0]
+			if f.kind == containerbridge.ExecFrameStdin {
+				unacked += len(f.payload)
+			}
 			queueFrames[0] = execOutboundFrame{}
 			queueFrames = queueFrames[1:]
 			queueBytes -= len(f.payload) + 5
+			if spec.flowControl {
+				queueCond.Broadcast()
+			}
 			queueMu.Unlock()
 
 			execWriteMu.Lock()
@@ -1498,6 +1626,34 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		}
 	}()
 
+	// waitForStdinRoom is flow-control backpressure on the client connection. While it waits nobody
+	// reads conn, so an empty stderr frame, which clients ignore, probes for a vanished client.
+	waitForStdinRoom := func() {
+		queueMu.Lock()
+		defer queueMu.Unlock()
+		if queueClosed || queueBytes < execStdinHighWaterBytes {
+			return
+		}
+		waiting := true
+		var probe *time.Timer
+		probe = time.AfterFunc(execClientProbeInterval, func() {
+			if writeToStub(containerbridge.ExecFrameStderr, nil) != nil {
+				terminateExec(false)
+				return
+			}
+			queueMu.Lock()
+			if waiting {
+				probe.Reset(execClientProbeInterval)
+			}
+			queueMu.Unlock()
+		})
+		for !queueClosed && queueBytes >= execStdinHighWaterBytes {
+			queueCond.Wait()
+		}
+		waiting = false
+		probe.Stop()
+	}
+
 	// Relay stdin / EOF / signal / resize frames from host client non-blockingly into the 16 MiB queue.
 	go func() {
 		for {
@@ -1510,6 +1666,9 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 			}
 			switch kind {
 			case containerbridge.ExecFrameStdin, containerbridge.ExecFrameEOF, containerbridge.ExecFrameSignal:
+				if spec.flowControl && kind == containerbridge.ExecFrameStdin {
+					waitForStdinRoom()
+				}
 				ok, overflowed := enqueueFrame(kind, payload)
 				if !ok {
 					if overflowed {
@@ -1522,7 +1681,7 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 					return
 				}
 			case containerbridge.ExecFrameResize:
-				if req.TTY {
+				if spec.tty {
 					if _, _, perr := containerbridge.ParseExecResizePayload(payload); perr == nil {
 						ok, overflowed := enqueueFrame(kind, payload)
 						if !ok {
@@ -1547,6 +1706,15 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		kind, payload, err := containerbridge.ReadExecFrame(demux)
 		if err != nil {
 			break
+		}
+		if kind == containerbridge.ExecFrameStdinAck {
+			if len(payload) == 4 {
+				queueMu.Lock()
+				unacked = max(0, unacked-int(binary.BigEndian.Uint32(payload)))
+				queueCond.Broadcast()
+				queueMu.Unlock()
+			}
+			continue
 		}
 		if kind == containerbridge.ExecFrameExit {
 			gotExit.Store(true)

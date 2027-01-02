@@ -38,11 +38,16 @@ const (
 	MaxConcurrentStreams = 256
 	StreamWindowBytes    = 256 * 1024
 
+	// OpenCodeLocalPort is the harness API inside a container. Node's own control socket may dial
+	// it, but restricted Mesh and container-to-container (C2C) targets never may.
+	OpenCodeLocalPort = 4096
+
 	// Independent per-lane / per-kind admission caps (true lane isolation).
 	MaxControlStreams     = 64
-	MaxBulkInboundStreams = 192
+	MaxBulkInboundStreams = MaxEgressStreams + MaxGatewayStreams + MaxC2CStreams
 	MaxEgressStreams      = 128
 	MaxGatewayStreams     = 64
+	MaxC2CStreams         = 64
 	MaxDialLocalStreams   = 64
 	MaxFSStreams          = 32
 	MaxFSTailStreams      = 8
@@ -69,6 +74,11 @@ const (
 	StreamKindPing      StreamKind = "ping"
 	StreamKindGateway   StreamKind = "gateway"
 	StreamKindDialLocal StreamKind = "dial_local"
+	// C2C source side: c2c_listen / c2c_close are broker -> bridge RPCs, and every connection the
+	// ephemeral listener accepts comes back as a framed bridge -> broker "c2c" stream.
+	StreamKindC2CListen StreamKind = "c2c_listen"
+	StreamKindC2CClose  StreamKind = "c2c_close"
+	StreamKindC2C       StreamKind = "c2c"
 	StreamKindFSStat    StreamKind = "fs_stat"
 	StreamKindFSReaddir StreamKind = "fs_readdir"
 	StreamKindFSRead    StreamKind = "fs_read"
@@ -89,6 +99,9 @@ const (
 	ExecFrameExit   byte = 5
 	ExecFrameEOF    byte = 6
 	ExecFrameResize byte = 7
+	// ExecFrameStdinAck (uint32 BE bytes) is bridge -> broker only, and only under
+	// `run --flow-control`. The broker consumes it and never forwards it to a client.
+	ExecFrameStdinAck byte = 8
 
 	MaxExecFrameBytes = 8 * 1024 * 1024
 )
@@ -123,7 +136,27 @@ type BridgeHello struct {
 type StreamHeader struct {
 	Kind       StreamKind `json:"kind"`
 	TargetPort int        `json:"target_port,omitempty"`
+	// Framed selects Data(1)/EOF(6) records after the DialLocalResult line (dial_local only).
+	Framed bool `json:"framed,omitempty"`
+	// ListenerID names a broker-issued C2C listener (c2c_listen, c2c_close, c2c).
+	ListenerID string `json:"listener_id,omitempty"`
 }
+
+// C2CListenResult answers c2c_listen and c2c_close as a single JSON line.
+type C2CListenResult struct {
+	OK         bool   `json:"ok"`
+	ListenPort int    `json:"listen_port,omitempty"`
+	Error      string `json:"error,omitempty"`
+	ErrorCode  string `json:"error_code,omitempty"`
+}
+
+// Bridge capabilities the broker requires before using an addition that an older bridge would
+// silently ignore.
+const (
+	CapDialLocalFramed = "dial_local_framed"
+	CapC2C             = "c2c"
+	CapExecFlowControl = "exec_flow_control"
+)
 
 // DialLocalResult is written as a single JSON line by noli-bridge on a StreamKindDialLocal stream
 // before switching to raw TCP forwarding.
