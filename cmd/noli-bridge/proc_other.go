@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 )
 
 func listenLoopbackNoReusePort(addr string) (net.Listener, error) {
@@ -17,9 +18,29 @@ func isAddrInUse(_ error) bool {
 	return false
 }
 
+func isConnRefused(_ error) bool {
+	return false
+}
+
+func isPtyEOF(_ error) bool {
+	return false
+}
+
 func setProcessGroup(_ *exec.Cmd) {}
 
-func killProcessGroup(pid int, _ string) {
+func isAllowedSignalName(name string) bool {
+	switch strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(name), "SIG")) {
+	case "HUP", "INT", "TERM", "KILL", "QUIT":
+		return true
+	default:
+		return false
+	}
+}
+
+func killProcessGroup(pid int, sigName string) {
+	if !isAllowedSignalName(sigName) {
+		return
+	}
 	if p, err := os.FindProcess(pid); err == nil {
 		_ = p.Kill()
 	}
@@ -35,5 +56,9 @@ func exitCodeFromWaitErr(waitErr error) int {
 			return code
 		}
 	}
+	return 1
+}
+
+func runKillFS(_ []string) int {
 	return 1
 }

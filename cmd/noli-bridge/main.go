@@ -21,6 +21,10 @@ import (
 
 var version = "dev"
 
+func bridgeCapabilities() []string {
+	return []string{"fs_serve", "pty_inband", "gateway_git", "dial_local", "wss_upgrade"}
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -40,12 +44,28 @@ func main() {
 		port := fs.Int("port", containerbridge.DefaultMcpPort, "loopback port to bind")
 		_ = fs.Parse(os.Args[2:])
 		os.Exit(runAgent(containerbridge.Lane(*laneStr), *port))
+	case "fs-serve":
+		os.Exit(runFSServe(os.Args[2:]))
+	case "kill-fs":
+		os.Exit(runKillFS(os.Args[2:]))
 	case "run":
-		args := os.Args[2:]
-		if len(args) > 0 && args[0] == "--" {
-			args = args[1:]
+		fs := flag.NewFlagSet("run", flag.ContinueOnError)
+		tty := fs.Bool("tty", false, "allocate an in-process Linux /dev/ptmx PTY for interactive terminal sessions")
+		cols := fs.Int("cols", 80, "initial PTY columns")
+		rows := fs.Int("rows", 24, "initial PTY rows")
+		if err := fs.Parse(os.Args[2:]); err != nil {
+			os.Exit(2)
 		}
-		os.Exit(runFramedExec(args))
+		cmdArgs := fs.Args()
+		if *tty {
+			c, r, err := containerbridge.ValidatePTYSize(*cols, *rows)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "noli-bridge run: %v\n", err)
+				os.Exit(2)
+			}
+			os.Exit(runFramedExec(cmdArgs, true, c, r))
+		}
+		os.Exit(runFramedExec(cmdArgs, false, 0, 0))
 	default:
 		usage()
 		os.Exit(2)
@@ -53,21 +73,28 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: noli-bridge <init|agent|run|--version>")
+	fmt.Fprintln(os.Stderr, "usage: noli-bridge <init|agent|fs-serve|run|--version>")
 }
 
 func runAgent(lane containerbridge.Lane, port int) int {
-	_ = containerbridge.SetNonDumpable()
+	if err := containerbridge.SetNonDumpable(); err != nil {
+		fmt.Fprintf(os.Stderr, "noli-bridge agent: SetNonDumpable failed: %v\n", err)
+		return 126
+	}
 
 	// Ignore SIGTERM while our mux session is open so PID 1's kill(-1, SIGTERM) during `docker stop`
 	// lets harnesses flush over the bridge before the broker closes the lane (Council 1 A5).
 	signal.Ignore(syscall.SIGTERM)
 
-	br := bufio.NewReaderSize(os.Stdin, 64*1024)
+	return runAgentIO(lane, port, os.Stdin, os.Stdout)
+}
+
+func runAgentIO(lane containerbridge.Lane, port int, in io.Reader, out io.Writer) int {
+	br := bufio.NewReaderSize(in, 64*1024)
 	var bHello containerbridge.BrokerHello
 	if err := containerbridge.ReadJSONLine(br, containerbridge.MaxHelloLineBytes, &bHello); err != nil {
-		_ = containerbridge.WriteJSONLine(os.Stdout, containerbridge.BridgeHello{
-			ProtocolVersion: containerbridge.ProtocolVersion,
+		_ = containerbridge.WriteJSONLine(out, containerbridge.BridgeHello{
+			ProtocolVersion: containerbridge.BridgeProtocolVersion,
 			MinVersion:      containerbridge.MinProtocolVersion,
 			MaxVersion:      containerbridge.MaxProtocolVersion,
 			BridgeVersion:   version,
@@ -78,17 +105,32 @@ func runAgent(lane containerbridge.Lane, port int) int {
 		return 1
 	}
 
-	if bHello.ProtocolVersion < containerbridge.MinProtocolVersion || bHello.ProtocolVersion > containerbridge.MaxProtocolVersion {
-		_ = containerbridge.WriteJSONLine(os.Stdout, containerbridge.BridgeHello{
-			ProtocolVersion: containerbridge.ProtocolVersion,
+	if bHello.ProtocolVersion != containerbridge.BridgeProtocolVersion {
+		_ = containerbridge.WriteJSONLine(out, containerbridge.BridgeHello{
+			ProtocolVersion: containerbridge.BridgeProtocolVersion,
 			MinVersion:      containerbridge.MinProtocolVersion,
 			MaxVersion:      containerbridge.MaxProtocolVersion,
 			BridgeVersion:   version,
 			Lane:            lane,
-			Error:           fmt.Sprintf("unsupported protocol version %d", bHello.ProtocolVersion),
+			Error:           fmt.Sprintf("unsupported protocol version %d (expected %d)", bHello.ProtocolVersion, containerbridge.BridgeProtocolVersion),
 			ErrorCode:       "version_mismatch",
 		})
 		return 1
+	}
+
+	if lane == containerbridge.LaneBulk {
+		if bHello.GatewayPort <= 0 || bHello.GatewayPort > 65535 || bHello.GatewayPort == port {
+			_ = containerbridge.WriteJSONLine(out, containerbridge.BridgeHello{
+				ProtocolVersion: containerbridge.BridgeProtocolVersion,
+				MinVersion:      containerbridge.MinProtocolVersion,
+				MaxVersion:      containerbridge.MaxProtocolVersion,
+				BridgeVersion:   version,
+				Lane:            lane,
+				Error:           fmt.Sprintf("invalid gateway_port %d for bulk lane", bHello.GatewayPort),
+				ErrorCode:       "invalid_gateway_port",
+			})
+			return 1
+		}
 	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
@@ -98,8 +140,8 @@ func runAgent(lane containerbridge.Lane, port int) int {
 		if isAddrInUse(err) {
 			code = "port_squat"
 		}
-		_ = containerbridge.WriteJSONLine(os.Stdout, containerbridge.BridgeHello{
-			ProtocolVersion: containerbridge.ProtocolVersion,
+		_ = containerbridge.WriteJSONLine(out, containerbridge.BridgeHello{
+			ProtocolVersion: containerbridge.BridgeProtocolVersion,
 			MinVersion:      containerbridge.MinProtocolVersion,
 			MaxVersion:      containerbridge.MaxProtocolVersion,
 			BridgeVersion:   version,
@@ -111,62 +153,149 @@ func runAgent(lane containerbridge.Lane, port int) int {
 	}
 	defer ln.Close()
 
-	if err := containerbridge.WriteJSONLine(os.Stdout, containerbridge.BridgeHello{
-		ProtocolVersion: containerbridge.ProtocolVersion,
-		MinVersion:      containerbridge.MinProtocolVersion,
-		MaxVersion:      containerbridge.MaxProtocolVersion,
-		BridgeVersion:   version,
-		Lane:            lane,
-		BoundPort:       port,
+	var gwLn net.Listener
+	boundGatewayPort := 0
+	if lane == containerbridge.LaneBulk {
+		gwAddr := fmt.Sprintf("127.0.0.1:%d", bHello.GatewayPort)
+		gwLn, err = listenLoopbackNoReusePort(gwAddr)
+		if err != nil {
+			code := "bind_failed"
+			if isAddrInUse(err) {
+				code = "port_squat"
+			}
+			_ = containerbridge.WriteJSONLine(out, containerbridge.BridgeHello{
+				ProtocolVersion: containerbridge.BridgeProtocolVersion,
+				MinVersion:      containerbridge.MinProtocolVersion,
+				MaxVersion:      containerbridge.MaxProtocolVersion,
+				BridgeVersion:   version,
+				Lane:            lane,
+				Error:           fmt.Sprintf("bind %s: %v", gwAddr, err),
+				ErrorCode:       code,
+			})
+			return 1
+		}
+		defer gwLn.Close()
+		boundGatewayPort = bHello.GatewayPort
+	}
+
+	if err := containerbridge.WriteJSONLine(out, containerbridge.BridgeHello{
+		ProtocolVersion:  containerbridge.BridgeProtocolVersion,
+		MinVersion:       containerbridge.MinProtocolVersion,
+		MaxVersion:       containerbridge.MaxProtocolVersion,
+		BridgeVersion:    version,
+		Lane:             lane,
+		BoundPort:        port,
+		BoundGatewayPort: boundGatewayPort,
+		Capabilities:     bridgeCapabilities(),
 	}); err != nil {
 		return 1
 	}
 
-	sess, err := yamux.Server(&stdioRWC{r: br, w: os.Stdout}, containerbridge.YamuxConfig())
+	sess, err := yamux.Server(&stdioRWC{r: br, w: out}, containerbridge.YamuxConfig())
 	if err != nil {
 		return 1
 	}
 	defer sess.Close()
 
-	streamKind := containerbridge.StreamKindMCP
-	if lane == containerbridge.LaneBulk {
-		streamKind = containerbridge.StreamKindEgress
-	}
-
-	// Close listener as soon as the broker disconnects so Accept returns cleanly.
+	// Close listeners as soon as the broker disconnects so Accept loops return cleanly.
 	go func() {
 		<-sess.CloseChan()
 		_ = ln.Close()
+		if gwLn != nil {
+			_ = gwLn.Close()
+		}
 	}()
 
-	var active atomic.Int64
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			return 0
-		}
-		if active.Add(1) > containerbridge.MaxConcurrentStreams {
-			active.Add(-1)
-			_ = conn.Close()
-			continue
-		}
-		go func(c net.Conn) {
-			defer active.Add(-1)
-			defer c.Close()
-			st, err := sess.OpenStream()
+	acceptLoop := func(listener net.Listener, kind containerbridge.StreamKind, targetPort int, maxStreams int64) {
+		var active atomic.Int64
+		for {
+			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			defer st.Close()
-			if err := containerbridge.WriteStreamHeader(st, containerbridge.StreamHeader{
-				Kind:       streamKind,
-				TargetPort: port,
-			}); err != nil {
+			if active.Add(1) > maxStreams {
+				active.Add(-1)
+				_ = conn.Close()
+				continue
+			}
+			go func(c net.Conn) {
+				defer active.Add(-1)
+				defer c.Close()
+				st, err := sess.OpenStream()
+				if err != nil {
+					return
+				}
+				defer st.Close()
+				if err := containerbridge.WriteStreamHeader(st, containerbridge.StreamHeader{
+					Kind:       kind,
+					TargetPort: targetPort,
+				}); err != nil {
+					return
+				}
+				splicePair(c, st)
+			}(conn)
+		}
+	}
+
+	if lane == containerbridge.LaneControl {
+		acceptLoop(ln, containerbridge.StreamKindMCP, port, containerbridge.MaxControlStreams)
+		return 0
+	}
+
+	// LaneBulk: serve 18080 (egress), 18082 (gateway), and Broker->Container dial_local streams concurrently.
+	reservedPorts := map[int]struct{}{
+		containerbridge.DefaultEgressPort:  {},
+		containerbridge.DefaultMcpPort:     {},
+		containerbridge.DefaultGatewayPort: {},
+		port:                               {},
+		boundGatewayPort:                   {},
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		acceptLoop(ln, containerbridge.StreamKindEgress, port, containerbridge.MaxEgressStreams)
+	}()
+	go func() {
+		defer wg.Done()
+		acceptLoop(gwLn, containerbridge.StreamKindGateway, boundGatewayPort, containerbridge.MaxGatewayStreams)
+	}()
+	go func() {
+		defer wg.Done()
+		var dialActive atomic.Int64
+		for {
+			st, err := sess.AcceptStream()
+			if err != nil {
 				return
 			}
-			splicePair(c, st)
-		}(conn)
-	}
+			if dialActive.Add(1) > containerbridge.MaxDialLocalStreams {
+				dialActive.Add(-1)
+				_ = st.Close()
+				continue
+			}
+			go func(stream *yamux.Stream) {
+				defer dialActive.Add(-1)
+				defer stream.Close()
+				_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+				hdr, err := containerbridge.ReadStreamHeader(stream)
+				if err != nil {
+					return
+				}
+				_ = stream.SetReadDeadline(time.Time{})
+				if hdr.Kind != containerbridge.StreamKindDialLocal {
+					return
+				}
+				handleDialLocalStream(sess, stream, hdr.TargetPort, reservedPorts)
+			}(st)
+		}
+	}()
+
+	<-sess.CloseChan()
+	_ = ln.Close()
+	_ = gwLn.Close()
+	wg.Wait()
+	return 0
 }
 
 const (
@@ -178,12 +307,19 @@ const (
 	defaultMaxPostExitDrainBytes = 256 * 1024
 )
 
-// runFramedExec wraps a container harness command inside its own process group (-pgid) and speaks
-// the 5-byte binary frame protocol over stdin/stdout so signals, stderr, EOF, and exit codes never
-// depend on Docker half-close or host-vs-container PID namespaces.
-func runFramedExec(args []string) int {
-	return runFramedExecIO(
+// runFramedExec wraps a container harness command (non-TTY process group or --tty Linux /dev/ptmx session)
+// and speaks the 5-byte binary frame protocol over stdin/stdout so signals, resize, stderr, EOF, and exit codes
+// never depend on Docker half-close, Docker TTY mode, or host-vs-container PID namespaces.
+func runFramedExec(args []string, tty bool, cols, rows uint16) int {
+	if err := containerbridge.SetNonDumpable(); err != nil {
+		fmt.Fprintf(os.Stderr, "noli-bridge run: SetNonDumpable failed: %v\n", err)
+		return 126
+	}
+	return runFramedExecIOOpts(
 		args,
+		tty,
+		cols,
+		rows,
 		os.Stdin,
 		os.Stdout,
 		defaultMaxQueuedStdinBytes,
@@ -195,6 +331,31 @@ func runFramedExec(args []string) int {
 
 func runFramedExecIO(
 	args []string,
+	frameIn io.Reader,
+	frameOut io.Writer,
+	maxQueuedStdinBytes int,
+	drainIdleTimeout time.Duration,
+	writeWedgeTimeout time.Duration,
+	maxPostExitDrainBytes int,
+) int {
+	return runFramedExecIOOpts(
+		args,
+		false,
+		0,
+		0,
+		frameIn,
+		frameOut,
+		maxQueuedStdinBytes,
+		drainIdleTimeout,
+		writeWedgeTimeout,
+		maxPostExitDrainBytes,
+	)
+}
+
+func runFramedExecIOOpts(
+	args []string,
+	tty bool,
+	cols, rows uint16,
 	frameIn io.Reader,
 	frameOut io.Writer,
 	maxQueuedStdinBytes int,
@@ -220,31 +381,58 @@ func runFramedExecIO(
 	}
 
 	cmd := exec.Command(args[0], args[1:]...)
-	setProcessGroup(cmd)
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "stdin pipe: %v\n", err)
-		return 126
+
+	var stdinWriter io.WriteCloser
+	var stdoutR, stdoutW *os.File
+	var stderrR, stderrW *os.File
+	var masterFile, slaveFile *os.File
+	var masterCloseOnce sync.Once
+	closeMaster := func() {
+		if masterFile != nil {
+			masterCloseOnce.Do(func() {
+				_ = masterFile.Close()
+			})
+		}
 	}
-	// Use independently owned os.Pipe() pairs rather than cmd.StdoutPipe()/StderrPipe():
-	// Go's cmd.Wait() closes StdoutPipe/StderrPipe as soon as the direct child exits, which
-	// races readers and truncates buffered final output.
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		fmt.Fprintf(os.Stderr, "stdout pipe: %v\n", err)
-		return 126
+
+	if tty {
+		var err error
+		masterFile, slaveFile, err = openLinuxPTY(cols, rows)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "open pty: %v\n", err)
+			return 2
+		}
+		configurePTYCmd(cmd, slaveFile)
+		stdinWriter = masterFile
+		stdoutR = masterFile
+	} else {
+		setProcessGroup(cmd)
+		var err error
+		stdinWriter, err = cmd.StdinPipe()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "stdin pipe: %v\n", err)
+			return 126
+		}
+		// Use independently owned os.Pipe() pairs rather than cmd.StdoutPipe()/StderrPipe():
+		// Go's cmd.Wait() closes StdoutPipe/StderrPipe as soon as the direct child exits, which
+		// races readers and truncates buffered final output.
+		stdoutR, stdoutW, err = os.Pipe()
+		if err != nil {
+			_ = stdinWriter.Close()
+			fmt.Fprintf(os.Stderr, "stdout pipe: %v\n", err)
+			return 126
+		}
+		stderrR, stderrW, err = os.Pipe()
+		if err != nil {
+			_ = stdinWriter.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			fmt.Fprintf(os.Stderr, "stderr pipe: %v\n", err)
+			return 126
+		}
+		cmd.Stdout = stdoutW
+		cmd.Stderr = stderrW
 	}
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		fmt.Fprintf(os.Stderr, "stderr pipe: %v\n", err)
-		return 126
-	}
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
 
 	var outMu sync.Mutex
 	var inWriteCount atomic.Int32
@@ -276,10 +464,16 @@ func runFramedExecIO(
 	}
 
 	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stderrR.Close()
-		_ = stderrW.Close()
+		if tty {
+			closeMaster()
+			_ = slaveFile.Close()
+		} else {
+			_ = stdinWriter.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stderrR.Close()
+			_ = stderrW.Close()
+		}
 		if !writeFrameBounded(containerbridge.ExecFrameStderr, []byte(err.Error()+"\n"), writeWedgeTimeout) {
 			return 1
 		}
@@ -290,9 +484,14 @@ func runFramedExecIO(
 		}
 		return 0
 	}
-	// Close parent's write ends immediately so EOF reaches our readers as soon as the child closes them.
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
+	if tty {
+		// Close parent's copy of the slave FD immediately so master reads EIO when child exits.
+		_ = slaveFile.Close()
+	} else {
+		// Close parent's write ends immediately so EOF reaches our readers as soon as the child closes them.
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+	}
 
 	childPID := cmd.Process.Pid
 	doneCh := make(chan struct{})
@@ -301,9 +500,26 @@ func runFramedExecIO(
 	var childExited atomic.Bool
 	var transportWedged atomic.Bool
 
+	sendSignal := func(sigName string) {
+		if tty {
+			signalPtySession(masterFile, childPID, sigName)
+		} else {
+			killProcessGroup(childPID, sigName)
+		}
+	}
+
+	closeReaders := func() {
+		if tty {
+			closeMaster()
+		} else {
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+		}
+	}
+
 	// Pre-exit & post-exit write-wedge watchdog: if frameOut.Write stalls past writeWedgeTimeout
 	// even while a high-output child is still running and blocked on a full kernel pipe, kill
-	// the child process group and close the pipes so cmd.Wait() never hangs indefinitely.
+	// the child process group/session and close the pipes so cmd.Wait() never hangs indefinitely.
 	checkInterval := drainIdleTimeout / 4
 	if checkInterval < 5*time.Millisecond {
 		checkInterval = 5 * time.Millisecond
@@ -322,14 +538,17 @@ func runFramedExecIO(
 				if inWriteCount.Load() > 0 {
 					if ws := writeStartNano.Load(); ws > 0 && time.Duration(nowMono()-ws) >= writeWedgeTimeout {
 						transportWedged.Store(true)
-						_ = stdoutR.Close()
-						_ = stderrR.Close()
+						closeReaders()
 						if !childExited.Load() {
-							killProcessGroup(childPID, "TERM")
-							select {
-							case <-doneCh:
-							case <-time.After(500 * time.Millisecond):
-								killProcessGroup(childPID, "KILL")
+							if tty {
+								cleanupPtySession(closeMaster, childPID, doneCh, false)
+							} else {
+								killProcessGroup(childPID, "TERM")
+								select {
+								case <-doneCh:
+								case <-time.After(500 * time.Millisecond):
+									killProcessGroup(childPID, "KILL")
+								}
 							}
 						}
 						return
@@ -339,7 +558,7 @@ func runFramedExecIO(
 		}
 	}()
 
-	// Forward container-level SIGTERM/SIGINT (e.g., from PID 1 on `docker stop`) to the child process group.
+	// Forward container-level SIGTERM/SIGINT (e.g., from PID 1 on `docker stop`) to the child process group/session.
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
@@ -353,14 +572,14 @@ func runFramedExecIO(
 				if sig == syscall.SIGINT {
 					name = "INT"
 				}
-				killProcessGroup(childPID, name)
+				sendSignal(name)
 			}
 		}
 	}()
 
-	// Decouple blocking stdinPipe writes from control/signal reading via a bounded mutex/cond queue
-	// so backpressured stdin never delays ExecFrameSignal or broker disconnect. Overflow is an
-	// explicit terminal failure (never silently dropping chunks and corrupting the stream).
+	// Decouple blocking stdin writes from control/signal/resize reading via a bounded mutex/cond queue
+	// (default 16 MiB >= MaxExecFrameBytes 8 MiB) so backpressured stdin never delays ExecFrameSignal,
+	// ExecFrameResize, or broker disconnect. Overflow is an explicit terminal failure.
 	var stdinMu sync.Mutex
 	stdinCond := sync.NewCond(&stdinMu)
 	var stdinQueue [][]byte
@@ -378,7 +597,9 @@ func runFramedExecIO(
 	}
 
 	go func() {
-		defer stdinPipe.Close()
+		if !tty {
+			defer stdinWriter.Close()
+		}
 		for {
 			stdinMu.Lock()
 			for len(stdinQueue) == 0 && !stdinClosed {
@@ -394,13 +615,13 @@ func runFramedExecIO(
 			stdinQueuedBytes -= len(chunk)
 			stdinMu.Unlock()
 
-			if _, err := stdinPipe.Write(chunk); err != nil {
+			if _, err := stdinWriter.Write(chunk); err != nil {
 				return
 			}
 		}
 	}()
 
-	// Read framed stdin / EOF / signal from host broker without ever blocking on child stdin.
+	// Read framed stdin / EOF / signal / resize from host broker without ever blocking on child stdin.
 	go func() {
 		br := bufio.NewReaderSize(frameIn, 64*1024)
 		for {
@@ -412,12 +633,16 @@ func runFramedExecIO(
 					return
 				default:
 				}
-				// Host broker disconnected before exit: terminate child process group cleanly.
-				killProcessGroup(childPID, "TERM")
-				select {
-				case <-doneCh:
-				case <-time.After(2 * time.Second):
-					killProcessGroup(childPID, "KILL")
+				// Host broker disconnected before exit: terminate child cleanly.
+				if tty {
+					cleanupPtySession(closeMaster, childPID, doneCh, false)
+				} else {
+					killProcessGroup(childPID, "TERM")
+					select {
+					case <-doneCh:
+					case <-time.After(2 * time.Second):
+						killProcessGroup(childPID, "KILL")
+					}
 				}
 				return
 			}
@@ -441,25 +666,32 @@ func runFramedExecIO(
 					}
 					stdinMu.Unlock()
 					if overflowed {
-						// Kill the process group immediately without touching frameOut so a wedged
-						// output sink can never delay terminating the child. The stderr diagnostic
-						// is emitted synchronously before ExecFrameExit once drain completes.
 						stdinOverflow.Store(true)
-						_ = stdinPipe.Close()
-						killProcessGroup(childPID, "TERM")
-						go func() {
-							select {
-							case <-doneCh:
-							case <-time.After(500 * time.Millisecond):
-								killProcessGroup(childPID, "KILL")
-							}
-						}()
+						if tty {
+							go cleanupPtySession(closeMaster, childPID, doneCh, false)
+						} else {
+							_ = stdinWriter.Close()
+							killProcessGroup(childPID, "TERM")
+							go func() {
+								select {
+								case <-doneCh:
+								case <-time.After(500 * time.Millisecond):
+									killProcessGroup(childPID, "KILL")
+								}
+							}()
+						}
 					}
 				}
 			case containerbridge.ExecFrameEOF:
 				closeStdinQueue()
 			case containerbridge.ExecFrameSignal:
-				killProcessGroup(childPID, string(payload))
+				sendSignal(string(payload))
+			case containerbridge.ExecFrameResize:
+				if tty {
+					if c, r, perr := containerbridge.ParseExecResizePayload(payload); perr == nil {
+						_ = resizeLinuxPTY(masterFile, c, r)
+					}
+				}
 			}
 		}
 	}()
@@ -467,10 +699,11 @@ func runFramedExecIO(
 	// Bound post-exit bytes per stream so a high-throughput noisy grandchild cannot flood the
 	// transport during the post-exit drain window.
 	var pumpWG sync.WaitGroup
-	pumpWG.Add(2)
-	pump := func(r *os.File, kind byte) {
+	pump := func(r *os.File, kind byte, isMaster bool) {
 		defer pumpWG.Done()
-		defer r.Close()
+		if !isMaster {
+			defer r.Close()
+		}
 		buf := make([]byte, 32*1024)
 		postExitBytes := 0
 		for {
@@ -488,14 +721,23 @@ func runFramedExecIO(
 				}
 			}
 			if rerr != nil {
+				if isMaster && isPtyEOF(rerr) {
+					return
+				}
 				return
 			}
 		}
 	}
-	go pump(stdoutR, containerbridge.ExecFrameStdout)
-	go pump(stderrR, containerbridge.ExecFrameStderr)
+	if tty {
+		pumpWG.Add(1)
+		go pump(stdoutR, containerbridge.ExecFrameStdout, true)
+	} else {
+		pumpWG.Add(2)
+		go pump(stdoutR, containerbridge.ExecFrameStdout, false)
+		go pump(stderrR, containerbridge.ExecFrameStderr, false)
+	}
 
-	// Reap the direct child first (leaving owned stdoutR/stderrR open so every buffered byte drains).
+	// Reap the direct child first (leaving owned pipes/PTY master open so every buffered byte drains).
 	waitErr := cmd.Wait()
 	childExited.Store(true)
 	close(doneCh)
@@ -507,12 +749,6 @@ func runFramedExecIO(
 		close(pumpsDone)
 	}()
 
-	// Separate pipe read-wait (`drainIdleTimeout`) from outbound write time (`writeWedgeTimeout`):
-	// - Time spent inside `frameOut.Write` (`inWriteCount > 0`) NEVER counts against `readWaitTotal`,
-	//   so a single slow write exceeding `drainIdleTimeout` never prematurely closes the pipes.
-	// - Cumulative non-write time (`readWaitTotal`) IS bounded by `drainIdleTimeout` (without reset)
-	//   so a noisy surviving grandchild writing small bursts every 10ms cannot keep drain open
-	//   past ~250ms even at the default 256 KiB post-exit byte cap.
 	if !transportWedged.Load() {
 		ticker := time.NewTicker(checkInterval)
 		defer ticker.Stop()
@@ -536,8 +772,7 @@ func runFramedExecIO(
 				}
 				readWaitTotal += delta
 				if readWaitTotal >= drainIdleTimeout {
-					_ = stdoutR.Close()
-					_ = stderrR.Close()
+					closeReaders()
 					select {
 					case <-pumpsDone:
 					case <-time.After(writeWedgeTimeout):
@@ -545,6 +780,18 @@ func runFramedExecIO(
 					}
 					break drainLoop
 				}
+			}
+		}
+	}
+
+	if tty {
+		// Bounded session cleanup BEFORE emitting final ExecFrameExit ack (Amendment #1).
+		cleanupPtySession(closeMaster, childPID, doneCh, true)
+		if !transportWedged.Load() {
+			select {
+			case <-pumpsDone:
+			case <-time.After(writeWedgeTimeout):
+				transportWedged.Store(true)
 			}
 		}
 	}
@@ -622,10 +869,16 @@ func splicePair(tcpConn net.Conn, stream *yamux.Stream) {
 }
 
 type stdioRWC struct {
-	r io.Reader
-	w io.Writer
+	r       io.Reader
+	w       io.Writer
+	closeFn func() error
 }
 
 func (s *stdioRWC) Read(p []byte) (int, error)  { return s.r.Read(p) }
 func (s *stdioRWC) Write(p []byte) (int, error) { return s.w.Write(p) }
-func (s *stdioRWC) Close() error                { return nil }
+func (s *stdioRWC) Close() error {
+	if s.closeFn != nil {
+		return s.closeFn()
+	}
+	return nil
+}

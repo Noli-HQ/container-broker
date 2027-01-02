@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -64,7 +66,7 @@ func (c *DockerClient) ExecCreate(ctx context.Context, containerID string, cfg E
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
-		fmt.Sprintf("http://docker/%s/containers/%s/exec", dockerAPIVersion, containerID),
+		fmt.Sprintf("http://docker/%s/containers/%s/exec", dockerAPIVersion, url.PathEscape(containerID)),
 		bytes.NewReader(body),
 	)
 	if err != nil {
@@ -99,7 +101,7 @@ func (c *DockerClient) ExecStartHijack(ctx context.Context, execID string) (net.
 	payload := `{"Detach":false,"Tty":false}`
 	reqText := fmt.Sprintf(
 		"POST /%s/exec/%s/start HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: %d\r\n\r\n%s",
-		dockerAPIVersion, execID, len(payload), payload,
+		dockerAPIVersion, url.PathEscape(execID), len(payload), payload,
 	)
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -124,11 +126,26 @@ func (c *DockerClient) ExecStartHijack(ctx context.Context, execID string) (net.
 	return conn, br, nil
 }
 
+type dockerStatusError struct {
+	op         string
+	statusCode int
+	body       string
+}
+
+func (e *dockerStatusError) Error() string {
+	return fmt.Sprintf("docker %s status %d: %s", e.op, e.statusCode, e.body)
+}
+
+func isDockerNotFound(err error) bool {
+	var se *dockerStatusError
+	return errors.As(err, &se) && se.statusCode == http.StatusNotFound
+}
+
 func (c *DockerClient) ExecInspect(ctx context.Context, execID string) (ExecInspectResult, error) {
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodGet,
-		fmt.Sprintf("http://docker/%s/exec/%s/json", dockerAPIVersion, execID),
+		fmt.Sprintf("http://docker/%s/exec/%s/json", dockerAPIVersion, url.PathEscape(execID)),
 		nil,
 	)
 	if err != nil {
@@ -141,7 +158,11 @@ func (c *DockerClient) ExecInspect(ctx context.Context, execID string) (ExecInsp
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode != http.StatusOK {
-		return ExecInspectResult{}, fmt.Errorf("docker exec inspect status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return ExecInspectResult{}, &dockerStatusError{
+			op:         "exec inspect",
+			statusCode: resp.StatusCode,
+			body:       strings.TrimSpace(string(raw)),
+		}
 	}
 	var res ExecInspectResult
 	if err := json.Unmarshal(raw, &res); err != nil {

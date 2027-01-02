@@ -2,13 +2,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -18,12 +22,19 @@ import (
 
 var version = "dev"
 
+const maxSpecStdinBytes = 256 * 1024
+
 type stringSliceFlag []string
 
 func (s *stringSliceFlag) String() string { return fmt.Sprintf("%v", []string(*s)) }
 func (s *stringSliceFlag) Set(v string) error {
 	*s = append(*s, v)
 	return nil
+}
+
+type execStdinSpec struct {
+	Env []string `json:"env"`
+	Cmd []string `json:"cmd"`
 }
 
 func main() {
@@ -81,29 +92,104 @@ func runServe(args []string) int {
 	return 0
 }
 
+// readExecSpecFromStdin reads a single newline-terminated JSON {env, cmd} spec line (<= 256 KiB)
+// via bufio.Reader and returns the same bufio.Reader so every buffered byte after '\n' is preserved.
+// Error messages NEVER echo raw spec bytes (they may contain MCP bearer tokens or secrets).
+func readExecSpecFromStdin(r io.Reader) ([]string, []string, *bufio.Reader, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(line)+len(frag) > maxSpecStdinBytes {
+			return nil, nil, nil, fmt.Errorf("exec-stdio --spec-stdin: spec line exceeds %d byte limit", maxSpecStdinBytes)
+		}
+		line = append(line, frag...)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, nil, nil, errors.New("exec-stdio --spec-stdin: unexpected EOF before newline")
+		}
+		return nil, nil, nil, errors.New("exec-stdio --spec-stdin: failed to read spec line from stdin")
+	}
+
+	trimmed := bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
+	var spec execStdinSpec
+	if err := json.Unmarshal(trimmed, &spec); err != nil {
+		return nil, nil, nil, errors.New("exec-stdio --spec-stdin: invalid JSON spec")
+	}
+	if len(spec.Cmd) == 0 || spec.Cmd[0] == "" {
+		return nil, nil, nil, errors.New("exec-stdio --spec-stdin: cmd must be a non-empty string array")
+	}
+	for i, arg := range spec.Cmd {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return nil, nil, nil, fmt.Errorf("exec-stdio --spec-stdin: cmd argument at index %d contains NUL byte", i)
+		}
+	}
+	for i, entry := range spec.Env {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 || strings.IndexByte(entry, 0) >= 0 {
+			return nil, nil, nil, fmt.Errorf("exec-stdio --spec-stdin: invalid env entry at index %d", i)
+		}
+	}
+	return spec.Env, spec.Cmd, br, nil
+}
+
 func runExecStdio(args []string) int {
-	fs := flag.NewFlagSet("exec-stdio", flag.ExitOnError)
+	return runExecStdioIO(args, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runExecStdioIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("exec-stdio", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	controlSock := fs.String("control", "", "broker control socket path")
 	threadID := fs.String("thread", "", "thread id")
 	user := fs.String("user", "", "container uid:gid")
 	workDir := fs.String("workdir", "/workspace", "working directory inside container")
 	maxStdoutBytes := fs.Int64("max-stdout-bytes", 0, "optional hard cap on stdout bytes (0 = unlimited)")
+	specStdin := fs.Bool("spec-stdin", false, "read JSON {env,cmd} spec line from stdin before piping stdin")
 	var envVars stringSliceFlag
 	fs.Var(&envVars, "env", "KEY=VALUE environment variable (repeatable)")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 
 	cmdArgs := fs.Args()
 	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
 		cmdArgs = cmdArgs[1:]
 	}
-	if *controlSock == "" || *threadID == "" || len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: noli-container-broker exec-stdio --control <sock> --thread <id> [--user uid:gid] [--workdir /workspace] [--env K=V]... -- <cmd...>")
-		return 2
+
+	stdinReader := stdin
+	if *specStdin {
+		if len(envVars) > 0 || len(cmdArgs) > 0 {
+			fmt.Fprintln(stderr, "exec-stdio: --spec-stdin cannot be combined with --env flags or command arguments")
+			return 2
+		}
+		if *controlSock == "" || *threadID == "" {
+			fmt.Fprintln(stderr, "usage: noli-container-broker exec-stdio --control <sock> --thread <id> [--user uid:gid] [--workdir /workspace] --spec-stdin")
+			return 2
+		}
+		specEnv, specCmd, restBR, err := readExecSpecFromStdin(stdin)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 2
+		}
+		envVars = specEnv
+		cmdArgs = specCmd
+		stdinReader = restBR
+	} else {
+		if *controlSock == "" || *threadID == "" || len(cmdArgs) == 0 {
+			fmt.Fprintln(stderr, "usage: noli-container-broker exec-stdio --control <sock> --thread <id> [--user uid:gid] [--workdir /workspace] [--env K=V]... -- <cmd...>")
+			return 2
+		}
 	}
 
 	conn, err := containerbroker.DialControlSocket(context.Background(), *controlSock)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "connect broker: %v\n", err)
+		fmt.Fprintf(stderr, "connect broker: %v\n", err)
 		return 125
 	}
 	defer conn.Close()
@@ -116,18 +202,27 @@ func runExecStdio(args []string) int {
 		Env:        envVars,
 		Cmd:        cmdArgs,
 	}); err != nil {
-		fmt.Fprintf(os.Stderr, "send exec_stdio request: %v\n", err)
+		fmt.Fprintf(stderr, "send exec_stdio request: %v\n", err)
 		return 125
 	}
 
 	br := bufio.NewReaderSize(conn, 64*1024)
 	var resp containerbroker.ControlResponse
 	if err := containerbridge.ReadJSONLine(br, 64*1024, &resp); err != nil {
-		fmt.Fprintf(os.Stderr, "read exec_stdio response: %v\n", err)
+		fmt.Fprintf(stderr, "read exec_stdio response: %v\n", err)
 		return 125
 	}
 	if !resp.OK {
-		fmt.Fprintf(os.Stderr, "exec_stdio rejected: %s\n", resp.Error)
+		if *specStdin {
+			// Never echo raw broker error text in --spec-stdin mode (could reflect secret env/cmd).
+			if resp.ErrorCode != "" {
+				fmt.Fprintf(stderr, "exec_stdio rejected (%s)\n", resp.ErrorCode)
+			} else {
+				fmt.Fprintln(stderr, "exec_stdio rejected")
+			}
+		} else {
+			fmt.Fprintf(stderr, "exec_stdio rejected: %s\n", resp.Error)
+		}
 		return 125
 	}
 
@@ -159,11 +254,11 @@ func runExecStdio(args []string) int {
 		}
 	}()
 
-	// Pump stdin to broker as binary frames + explicit in-band EOF.
+	// Pump stdin (preserving any buffered bytes past the --spec-stdin line) to broker as binary frames + EOF.
 	go func() {
 		buf := make([]byte, 32*1024)
 		for {
-			n, rerr := os.Stdin.Read(buf)
+			n, rerr := stdinReader.Read(buf)
 			if n > 0 {
 				if err := sendFrame(containerbridge.ExecFrameStdin, buf[:n]); err != nil {
 					return
@@ -176,7 +271,7 @@ func runExecStdio(args []string) int {
 		}
 	}()
 
-	exitCode := pumpExecFrames(br, os.Stdout, os.Stderr, *maxStdoutBytes, func() {
+	exitCode := pumpExecFrames(br, stdout, stderr, *maxStdoutBytes, func() {
 		_ = sendFrame(containerbridge.ExecFrameSignal, []byte("TERM"))
 		_ = conn.Close()
 	})

@@ -78,11 +78,11 @@ func TestParseClientHelloSNIRejectsMultipleNames(t *testing.T) {
 	ext.Write(sniList.Bytes())
 
 	var body bytes.Buffer
-	body.Write([]byte{0x03, 0x03})           // legacy_version
-	body.Write(make([]byte, 32))             // random
-	body.WriteByte(0)                        // session_id len
+	body.Write([]byte{0x03, 0x03})             // legacy_version
+	body.Write(make([]byte, 32))               // random
+	body.WriteByte(0)                          // session_id len
 	body.Write([]byte{0x00, 0x02, 0x13, 0x01}) // cipher_suites
-	body.Write([]byte{0x01, 0x00})           // compression
+	body.Write([]byte{0x01, 0x00})             // compression
 	_ = binary.Write(&body, binary.BigEndian, uint16(ext.Len()))
 	body.Write(ext.Bytes())
 
@@ -248,6 +248,9 @@ func TestExecFrameRoundTrip(t *testing.T) {
 	if err := WriteExecFrame(&buf, ExecFrameEOF, nil); err != nil {
 		t.Fatal(err)
 	}
+	if err := WriteExecResizeFrame(&buf, 120, 42); err != nil {
+		t.Fatal(err)
+	}
 	kind, payload, err := ReadExecFrame(&buf)
 	if err != nil || kind != ExecFrameStdin || string(payload) != "ping" {
 		t.Fatalf("frame 1 mismatch: kind=%d payload=%q err=%v", kind, payload, err)
@@ -255,5 +258,109 @@ func TestExecFrameRoundTrip(t *testing.T) {
 	kind, payload, err = ReadExecFrame(&buf)
 	if err != nil || kind != ExecFrameEOF || len(payload) != 0 {
 		t.Fatalf("frame 2 mismatch: kind=%d payload=%q err=%v", kind, payload, err)
+	}
+	kind, payload, err = ReadExecFrame(&buf)
+	if err != nil || kind != ExecFrameResize {
+		t.Fatalf("frame 3 mismatch: kind=%d payload=%x err=%v", kind, payload, err)
+	}
+	cols, rows, err := ParseExecResizePayload(payload)
+	if err != nil || cols != 120 || rows != 42 {
+		t.Fatalf("resize decode mismatch: cols=%d rows=%d err=%v", cols, rows, err)
+	}
+	if err := WriteExecResizeFrame(&buf, 0, 24); err == nil {
+		t.Fatal("expected cols=0 resize frame rejected")
+	}
+	if err := WriteExecResizeFrame(&buf, 1001, 24); err == nil {
+		t.Fatal("expected cols=1001 resize frame rejected")
+	}
+	if err := WriteExecResizeFrame(&buf, 80, 501); err == nil {
+		t.Fatal("expected rows=501 resize frame rejected")
+	}
+	if _, _, err := ParseExecResizePayload([]byte{1, 2, 3}); err == nil {
+		t.Fatal("expected short resize payload rejected")
+	}
+}
+
+func TestProtocolVersionSplitConstants(t *testing.T) {
+	if ProtocolVersion != BridgeProtocolVersion {
+		t.Fatalf("ProtocolVersion (%d) must mirror BridgeProtocolVersion (%d)", ProtocolVersion, BridgeProtocolVersion)
+	}
+	if BridgeProtocolVersion != 2 {
+		t.Fatalf("expected BridgeProtocolVersion == 2, got %d", BridgeProtocolVersion)
+	}
+	if IngressProtocolVersion != 1 {
+		t.Fatalf("expected IngressProtocolVersion == 1, got %d", IngressProtocolVersion)
+	}
+	if ControlAPIVersion != 2 {
+		t.Fatalf("expected ControlAPIVersion == 2, got %d", ControlAPIVersion)
+	}
+}
+
+func TestPrivateAllowedPinnedDialerRules(t *testing.T) {
+	hostIPs := []netip.Addr{netip.MustParseAddr("10.0.0.99"), netip.MustParseAddr("203.0.113.42")}
+	allowed := []string{
+		"1.1.1.1",
+		"10.0.0.1",
+		"172.16.5.4",
+		"192.168.1.5",
+		"100.64.0.1",
+		"100.100.100.100",
+		"fc00::1",
+		"fd12:3456::1",
+		"::ffff:10.0.0.5",
+	}
+	for _, s := range allowed {
+		addr := netip.MustParseAddr(s)
+		if IsBlockedPrivateAllowedIP(addr, hostIPs) {
+			t.Errorf("expected %s to be allowed when allow_private_upstream=true", s)
+		}
+	}
+
+	stillBlocked := []string{
+		"0.0.0.0",
+		"0.1.2.3",
+		"100.100.100.200", // Alibaba Cloud metadata
+		"127.0.0.1",
+		"127.255.255.1",
+		"169.254.169.254",
+		"192.0.0.1",
+		"198.18.0.1",
+		"224.0.0.1",
+		"240.0.0.1",
+		"255.255.255.255",
+		"::",
+		"::1",
+		"::ffff:127.0.0.1",
+		"::ffff:169.254.169.254",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b::10.0.0.1",
+		"64:ff9b:1::10.0.0.1",
+		"100::1",
+		"fd00:ec2::254", // AWS IPv6 IMDS
+		"fe80::1",
+		"ff02::1",
+		"10.0.0.99",    // local host interface IP must still be blocked
+		"203.0.113.42", // local host interface IP
+	}
+	for _, s := range stillBlocked {
+		addr := netip.MustParseAddr(s)
+		if !IsBlockedPrivateAllowedIP(addr, hostIPs) {
+			t.Errorf("expected %s to remain blocked even with allow_private_upstream=true", s)
+		}
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	d := NewPrivateAllowedPinnedDialer(2*time.Second, func() []netip.Addr { return nil })
+	conn, err := d.Dial("tcp", ln.Addr().String())
+	if err == nil {
+		_ = conn.Close()
+		t.Fatalf("expected private-allowed dialer to still block loopback %s", ln.Addr())
+	}
+	if !errors.Is(err, ErrBlockedIP) {
+		t.Fatalf("expected ErrBlockedIP, got %v", err)
 	}
 }
