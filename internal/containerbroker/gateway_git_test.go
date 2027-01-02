@@ -69,6 +69,8 @@ func TestGitGatewayRouteValidationAndSecurityAttacks(t *testing.T) {
 	var ingressHits atomic.Int64
 	var lastUpGitProtocol string
 	var lastUpAuth string
+	var lastUpRequestURI string
+	var blockedHosts []string
 	var mu sync.Mutex
 
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +78,7 @@ func TestGitGatewayRouteValidationAndSecurityAttacks(t *testing.T) {
 		mu.Lock()
 		lastUpGitProtocol = r.Header.Get("Git-Protocol")
 		lastUpAuth = r.Header.Get("Authorization")
+		lastUpRequestURI = r.RequestURI
 		mu.Unlock()
 		if r.URL.Path == "/org/redir/info/refs" {
 			http.Redirect(w, r, "/org/redir/other", http.StatusFound)
@@ -109,6 +112,11 @@ func TestGitGatewayRouteValidationAndSecurityAttacks(t *testing.T) {
 		Generation:        2,
 		Policy:            pol,
 		UpstreamTransport: upstream.Client().Transport,
+		OnBlockedHost: func(host string, _ int, _ string) {
+			mu.Lock()
+			blockedHosts = append(blockedHosts, host)
+			mu.Unlock()
+		},
 		AuthorizeGit: func(_ context.Context, req GitAuthRequest) (GitAuthResponse, error) {
 			ingressHits.Add(1)
 			if req.RepoPath == "org/denied" {
@@ -165,7 +173,9 @@ func TestGitGatewayRouteValidationAndSecurityAttacks(t *testing.T) {
 		{"encoded %23", "GET /git/github.com/org/repo%23/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: 127.0.0.1:18082\r\n\r\n", 403},
 		{"disallowed host", "GET /git/gitlab.com/org/repo/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: 127.0.0.1:18082\r\n\r\n", 403},
 		{"gzip receive-pack", "POST /git/github.com/org/repo/git-receive-pack HTTP/1.1\r\nHost: 127.0.0.1:18082\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\n0000", 415},
+		{"duplicate Content-Encoding", "POST /git/github.com/org/repo/git-receive-pack HTTP/1.1\r\nHost: 127.0.0.1:18082\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Encoding: \r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\n0000", 415},
 		{"bad Expect", "POST /git/github.com/org/repo/git-receive-pack HTTP/1.1\r\nHost: 127.0.0.1:18082\r\nContent-Type: application/x-git-receive-pack-request\r\nExpect: something-else\r\nContent-Length: 4\r\n\r\n0000", 417},
+		{"duplicate Expect", "POST /git/github.com/org/repo/git-receive-pack HTTP/1.1\r\nHost: 127.0.0.1:18082\r\nContent-Type: application/x-git-receive-pack-request\r\nExpect: 100-continue\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n0000", 417},
 	}
 	for _, tc := range blockedRequests {
 		resp, _ := sendGatewayRawHTTP(t, gp, tc.raw)
@@ -175,6 +185,19 @@ func TestGitGatewayRouteValidationAndSecurityAttacks(t *testing.T) {
 	}
 	if ingressHits.Load() != 0 || upstreamHits.Load() != 0 {
 		t.Fatalf("blocked route attacks hit ingress (%d) or upstream (%d)", ingressHits.Load(), upstreamHits.Load())
+	}
+	// Verify rejected Git routes pass parsed host (github.com) to OnBlockedHost!
+	mu.Lock()
+	sawGitHubBlocked := false
+	for _, h := range blockedHosts {
+		if h == "github.com" {
+			sawGitHubBlocked = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !sawGitHubBlocked {
+		t.Fatalf("expected rejected git route to report parsed host github.com to OnBlockedHost, got %v", blockedHosts)
 	}
 
 	// 2. push-cert rejected (403) and >200 refs / >64 KiB authz JSON rejected (413) BEFORE ContainerIngress.
@@ -232,6 +255,36 @@ func TestGitGatewayRouteValidationAndSecurityAttacks(t *testing.T) {
 		"0000PACK1234"
 	if _, st, _ := parseReceivePackPreamble(strings.NewReader(badShallow)); st != http.StatusBadRequest {
 		t.Fatalf("expected shallow after ref update rejected with 400, got %d", st)
+	}
+
+	// 3b. Reject invalid UTF-8 ref names, duplicate refName commands, control chars in capabilities,
+	//     and newline inside cmdPart before NUL!
+	badPreambles := []struct {
+		name string
+		body string
+	}{
+		{"invalid UTF-8 ref", pktLine(zeroOID+" "+newOID+" refs/heads/\xffbad\x00report-status\n") + "0000PACK1234"},
+		{"duplicate refName", pktLine(zeroOID+" "+newOID+" refs/heads/dup\x00report-status\n") + pktLine(zeroOID+" "+newOID+" refs/heads/dup\n") + "0000PACK1234"},
+		{"tab in capabilities", pktLine(zeroOID+" "+newOID+" refs/heads/feat\x00report-status\tside-band-64k\n") + "0000PACK1234"},
+		{"newline before NUL", pktLine(zeroOID+" "+newOID+" refs/heads/feat\n\x00report-status\n") + "0000PACK1234"},
+	}
+	for _, tc := range badPreambles {
+		if _, st, _ := parseReceivePackPreamble(strings.NewReader(tc.body)); st != http.StatusBadRequest {
+			t.Errorf("%s: expected 400 Bad Request, got %d", tc.name, st)
+		}
+	}
+
+	// 3c. Percent-encoded %20 in repo path must NOT be double-encoded to %2520 upstream!
+	respPct, _ := sendGatewayRawHTTP(t, gp,
+		"GET /git/github.com/org/my%20repo/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: 127.0.0.1:18082\r\n\r\n")
+	if respPct.StatusCode != 200 {
+		t.Fatalf("expected 200 on %%20 repo path, got %d", respPct.StatusCode)
+	}
+	mu.Lock()
+	gotPctURI := lastUpRequestURI
+	mu.Unlock()
+	if gotPctURI != "/org/my%20repo/info/refs?service=git-upload-pack" {
+		t.Fatalf("%%20 double-encoded or corrupted upstream: got %q", gotPctURI)
 	}
 
 	// 4. Git-Protocol: version=2 forwarded on upload-pack, stripped on receive-pack & Set-Cookie stripped on response.
@@ -670,4 +723,54 @@ func TestRealGitPushOver1MiBEndToEnd(t *testing.T) {
 	if !sawProbe.Load() {
 		t.Fatal("expected >1 MiB git push with default http.postBuffer to trigger bare 0000 probe")
 	}
+}
+
+func TestGitReceivePackMidStreamUpstreamErrorFlushesPendingAndSkipsCallback(t *testing.T) {
+	// Verify that on a mid-stream upstream read error (e.g. ErrByteLimitExceeded or truncated upstream),
+	// writeStreamedResponseWithEOFHook flushes already-received pending bytes to Git BEFORE aborting
+	// without the closing chunk terminator 0\r\n\r\n, AND does NOT invoke ReportGitPushResult!
+	var cbCalled atomic.Bool
+	partialPrefix := sideBandPkt(2, "remote: partial hook message\n")
+	errBody := &chunkThenErrReader{
+		chunks: [][]byte{[]byte(partialPrefix)},
+		err:    ErrByteLimitExceeded,
+	}
+	resp := &http.Response{
+		StatusCode:    http.StatusOK,
+		ContentLength: -1,
+		Header:        http.Header{"Content-Type": []string{"application/x-git-receive-pack-result"}},
+		Body:          io.NopCloser(errBody),
+	}
+	var wire bytes.Buffer
+	err := writeStreamedResponseWithEOFHook(&wire, http.MethodPost, resp, true, nil, func() {
+		cbCalled.Store(true)
+	})
+	if err == nil {
+		t.Fatal("expected non-EOF error propagated from writeStreamedResponseWithEOFHook")
+	}
+	if cbCalled.Load() {
+		t.Fatal("beforeFinalFlush / ReportGitPushResult MUST NOT run on non-EOF upstream error")
+	}
+	out := wire.String()
+	if !strings.Contains(out, "remote: partial hook message") {
+		t.Fatalf("expected buffered pending bytes flushed to client before abort, got %q", out)
+	}
+	if strings.HasSuffix(out, "0\r\n\r\n") {
+		t.Fatalf("aborted chunked stream must NOT emit closing 0\\r\\n\\r\\n terminator: %q", out)
+	}
+}
+
+type chunkThenErrReader struct {
+	chunks [][]byte
+	err    error
+}
+
+func (r *chunkThenErrReader) Read(p []byte) (int, error) {
+	if len(r.chunks) > 0 {
+		c := r.chunks[0]
+		r.chunks = r.chunks[1:]
+		n := copy(p, c)
+		return n, nil
+	}
+	return 0, r.err
 }

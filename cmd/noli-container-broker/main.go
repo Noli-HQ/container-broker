@@ -213,7 +213,16 @@ func runExecStdioIO(args []string, stdin io.Reader, stdout, stderr io.Writer) in
 		return 125
 	}
 	if !resp.OK {
-		fmt.Fprintf(stderr, "exec_stdio rejected: %s\n", resp.Error)
+		if *specStdin {
+			// Never echo raw broker error text in --spec-stdin mode (could reflect secret env/cmd).
+			if resp.ErrorCode != "" {
+				fmt.Fprintf(stderr, "exec_stdio rejected (%s)\n", resp.ErrorCode)
+			} else {
+				fmt.Fprintln(stderr, "exec_stdio rejected")
+			}
+		} else {
+			fmt.Fprintf(stderr, "exec_stdio rejected: %s\n", resp.Error)
+		}
 		return 125
 	}
 

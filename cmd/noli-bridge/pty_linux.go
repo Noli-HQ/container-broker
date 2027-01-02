@@ -160,6 +160,10 @@ func listSessionPIDs(targetSID int) []int {
 		if len(fields) < 4 {
 			continue
 		}
+		// Skip zombies/dead tasks so post-exit cleanup does not spin waiting on an unreaped Z task.
+		if fields[0] == "Z" || fields[0] == "X" {
+			continue
+		}
 		sid, err := strconv.Atoi(fields[3])
 		if err == nil && sid == targetSID {
 			pids = append(pids, pid)

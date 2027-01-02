@@ -62,9 +62,19 @@ type ProviderAuthResponse struct {
 	UpstreamBaseURL string            `json:"upstream_base_url,omitempty"`
 }
 
+type policyCategory string
+
+const (
+	policyCategoryConnect         policyCategory = "connect"
+	policyCategoryProviderGateway policyCategory = "provider_gateway"
+	policyCategoryGitGateway      policyCategory = "git_gateway"
+)
+
 type trackedItem struct {
-	conn   net.Conn
-	cancel context.CancelFunc
+	category policyCategory
+	host     string
+	conn     net.Conn
+	cancel   context.CancelFunc
 }
 
 // EgressPolicy holds a thread container's live allowlist, provider gateway hosts, and Git gateway hosts.
@@ -73,7 +83,7 @@ type EgressPolicy struct {
 	allowedHosts map[string]struct{}
 	gatewayHosts map[string]struct{}
 	gitHosts     map[string]struct{}
-	active       map[string]map[*trackedItem]struct{}
+	active       map[*trackedItem]struct{}
 }
 
 func NewEgressPolicy(allowed, gateway, gitHosts []string) *EgressPolicy {
@@ -81,7 +91,7 @@ func NewEgressPolicy(allowed, gateway, gitHosts []string) *EgressPolicy {
 		allowedHosts: make(map[string]struct{}),
 		gatewayHosts: make(map[string]struct{}),
 		gitHosts:     make(map[string]struct{}),
-		active:       make(map[string]map[*trackedItem]struct{}),
+		active:       make(map[*trackedItem]struct{}),
 	}
 	p.Update(allowed, gateway, gitHosts)
 	return p
@@ -115,19 +125,21 @@ func (p *EgressPolicy) Update(allowed, gateway, gitHosts []string) {
 	p.allowedHosts = nextAllowed
 	p.gatewayHosts = nextGateway
 	p.gitHosts = nextGit
-	for key, items := range p.active {
+	for item := range p.active {
 		keep := false
-		if strings.HasPrefix(key, "git:") {
-			gitHost := strings.TrimPrefix(key, "git:")
-			keep = hostMatchesSet(gitHost, nextGit)
-		} else {
-			keep = hostMatchesSet(key, nextAllowed) || hostMatchesSet(key, nextGateway)
+		switch item.category {
+		case policyCategoryConnect:
+			keep = !hostMatchesSet(item.host, nextGateway) &&
+				!hostMatchesSet(item.host, nextGit) &&
+				hostMatchesSet(item.host, nextAllowed)
+		case policyCategoryProviderGateway:
+			keep = hostMatchesSet(item.host, nextGateway)
+		case policyCategoryGitGateway:
+			keep = hostMatchesSet(item.host, nextGit)
 		}
 		if !keep {
-			for item := range items {
-				toClose = append(toClose, item)
-			}
-			delete(p.active, key)
+			toClose = append(toClose, item)
+			delete(p.active, item)
 		}
 	}
 	p.mu.Unlock()
@@ -167,45 +179,49 @@ func (p *EgressPolicy) IsAllowedConnectHost(host string) bool {
 	return hostMatchesSet(host, p.allowedHosts)
 }
 
+func categoryAndHostFromKey(host string) (policyCategory, string) {
+	if strings.HasPrefix(host, "git:") {
+		return policyCategoryGitGateway, normalizeHost(strings.TrimPrefix(host, "git:"))
+	}
+	return policyCategoryConnect, normalizeHost(host)
+}
+
 func (p *EgressPolicy) Track(host string, c net.Conn) func() {
-	return p.trackItem(host, &trackedItem{conn: c})
+	cat, h := categoryAndHostFromKey(host)
+	return p.TrackCategory(cat, h, c)
 }
 
 func (p *EgressPolicy) TrackCancel(host string, cancel context.CancelFunc) func() {
-	return p.trackItem(host, &trackedItem{cancel: cancel})
+	cat, h := categoryAndHostFromKey(host)
+	return p.TrackCancelCategory(cat, h, cancel)
 }
 
-func (p *EgressPolicy) trackItem(host string, item *trackedItem) func() {
-	host = normalizeHost(host)
+func (p *EgressPolicy) TrackCategory(cat policyCategory, host string, c net.Conn) func() {
+	return p.trackItem(&trackedItem{category: cat, host: normalizeHost(host), conn: c})
+}
+
+func (p *EgressPolicy) TrackCancelCategory(cat policyCategory, host string, cancel context.CancelFunc) func() {
+	return p.trackItem(&trackedItem{category: cat, host: normalizeHost(host), cancel: cancel})
+}
+
+func (p *EgressPolicy) trackItem(item *trackedItem) func() {
 	p.mu.Lock()
-	set := p.active[host]
-	if set == nil {
-		set = make(map[*trackedItem]struct{})
-		p.active[host] = set
-	}
-	set[item] = struct{}{}
+	p.active[item] = struct{}{}
 	p.mu.Unlock()
 	return func() {
 		p.mu.Lock()
-		if s := p.active[host]; s != nil {
-			delete(s, item)
-			if len(s) == 0 {
-				delete(p.active, host)
-			}
-		}
+		delete(p.active, item)
 		p.mu.Unlock()
 	}
 }
 
 func (p *EgressPolicy) CloseAll() {
 	p.mu.Lock()
-	var items []*trackedItem
-	for _, set := range p.active {
-		for item := range set {
-			items = append(items, item)
-		}
+	items := make([]*trackedItem, 0, len(p.active))
+	for item := range p.active {
+		items = append(items, item)
 	}
-	p.active = make(map[string]map[*trackedItem]struct{})
+	p.active = make(map[*trackedItem]struct{})
 	p.mu.Unlock()
 	for _, item := range items {
 		if item.cancel != nil {
@@ -422,17 +438,23 @@ func readBoundedRequest(conn net.Conn, tbr *bufio.Reader, lr *resettableLimitRea
 	}
 }
 
+// drainAndCloseBody drains at most maxDrain unread body bytes so keep-alive framing stays synced.
+// CRITICAL: It ONLY calls body.Close() when EOF is reached within maxDrain; if the client stalls
+// or exceeds maxDrain, it returns false WITHOUT calling body.Close() (because (*http.body).Close()
+// would unboundedly drain the rest of the body before closing the connection).
 func drainAndCloseBody(conn net.Conn, body io.ReadCloser, maxDrain int64) bool {
 	if body == nil || body == http.NoBody {
 		return true
 	}
 	if conn != nil {
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 		defer conn.SetReadDeadline(time.Time{})
 	}
 	n, err := io.Copy(io.Discard, io.LimitReader(body, maxDrain+1))
-	closeErr := body.Close()
-	return err == nil && closeErr == nil && n <= maxDrain
+	if err != nil || n > maxDrain {
+		return false
+	}
+	return body.Close() == nil
 }
 
 // HandleConn serves one proxied connection coming from container 127.0.0.1:18080 over the bulk yamux lane.
@@ -575,7 +597,7 @@ func (ep *EgressProxy) handleScopedTLSGateway(ctx context.Context, client net.Co
 		ep.notifyBlocked(host, 443, "gateway_sni_mismatch:"+sni)
 		return
 	}
-	untrack := ep.Policy.Track(host, tlsConn)
+	untrack := ep.Policy.TrackCategory(policyCategoryProviderGateway, host, tlsConn)
 	defer untrack()
 	// Re-check gateway allowlist immediately after Track to close the handshake-vs-revocation race.
 	if !ep.Policy.IsGatewayHost(host) {
@@ -745,7 +767,7 @@ func (ep *EgressProxy) handleGatewayWebSocket(
 
 	dialCtx, cancelDial := context.WithTimeout(ctx, wsHandshakeTimeout)
 	defer cancelDial()
-	untrackDial := ep.Policy.TrackCancel(host, cancelDial)
+	untrackDial := ep.Policy.TrackCancelCategory(policyCategoryProviderGateway, host, cancelDial)
 	defer untrackDial()
 	if !ep.Policy.IsGatewayHost(host) {
 		_ = writeHTTPResponse(tlsConn, http.StatusForbidden, "gateway host revoked")
@@ -783,7 +805,7 @@ func (ep *EgressProxy) handleGatewayWebSocket(
 	}
 	defer upConn.Close()
 
-	untrackUp := ep.Policy.Track(host, upConn)
+	untrackUp := ep.Policy.TrackCategory(policyCategoryProviderGateway, host, upConn)
 	defer untrackUp()
 	if !ep.Policy.IsGatewayHost(host) {
 		_ = writeHTTPResponse(tlsConn, http.StatusForbidden, "gateway host revoked")
@@ -823,8 +845,10 @@ func (ep *EgressProxy) handleGatewayWebSocket(
 		_ = writeHTTPResponse(tlsConn, http.StatusBadGateway, "failed to write upstream websocket upgrade")
 		return
 	}
-	upBR := bufio.NewReaderSize(upConn, 32*1024)
-	resp, err := http.ReadResponse(upBR, upReq)
+	// Cap upstream WebSocket response header bytes at maxProxyHeaderBytes before http.ReadResponse.
+	upLR := newResettableLimitReader(upConn)
+	upBR := bufio.NewReaderSize(upLR, maxProxyHeaderBytes+4096)
+	resp, err := readBoundedResponse(upConn, upBR, upLR, upReq)
 	if err != nil {
 		_ = writeHTTPResponse(tlsConn, http.StatusBadGateway, "failed to read upstream websocket response")
 		return
@@ -837,9 +861,12 @@ func (ep *EgressProxy) handleGatewayWebSocket(
 		return
 	}
 
-	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "websocket") ||
+	// Reject duplicate or mismatched Upgrade / Sec-WebSocket-Accept handshake headers.
+	upUpgrades := resp.Header.Values("Upgrade")
+	upAccepts := resp.Header.Values("Sec-WebSocket-Accept")
+	if len(upUpgrades) != 1 || !strings.EqualFold(strings.TrimSpace(upUpgrades[0]), "websocket") ||
 		!headerContainsToken(resp.Header, "Connection", "upgrade") ||
-		strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != computeWebSocketAccept(clientKey) {
+		len(upAccepts) != 1 || strings.TrimSpace(upAccepts[0]) != computeWebSocketAccept(clientKey) {
 		_ = resp.Body.Close()
 		_ = writeHTTPResponse(tlsConn, http.StatusBadGateway, "invalid upstream websocket handshake")
 		return
@@ -899,22 +926,85 @@ func buildGatewayTargetURL(host, upstreamBaseURL string, inURL *url.URL) (string
 	return out.String(), authPath, nil
 }
 
+// readBoundedResponse bounds upstream HTTP/1.1 response header bytes before http.ReadResponse
+// so a hostile/misbehaving upstream cannot OOM the broker during a WebSocket handshake.
+func readBoundedResponse(_ net.Conn, br *bufio.Reader, lr *resettableLimitReader, req *http.Request) (*http.Response, error) {
+	defer lr.SetUnlimited()
+	for {
+		avail := br.Buffered()
+		if avail > 0 {
+			peekN := avail
+			if peekN > maxProxyHeaderBytes {
+				peekN = maxProxyHeaderBytes
+			}
+			buf, err := br.Peek(peekN)
+			if idx := findHeaderEnd(buf); idx >= 0 {
+				lr.SetUnlimited()
+				return http.ReadResponse(br, req)
+			}
+			if avail >= maxProxyHeaderBytes {
+				return nil, errHeaderLimitExceeded
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		if avail+1 > maxProxyHeaderBytes {
+			return nil, errHeaderLimitExceeded
+		}
+		lr.SetLimit(int64(maxProxyHeaderBytes - avail))
+		if _, err := br.Peek(avail + 1); err != nil {
+			return nil, err
+		}
+	}
+}
+
 // detachableBody lets http.Transport read from inReq.Body without calling inReq.Body.Close()
-// directly, and synchronizes detachment before forwardGatewayRequest drains any unread bytes
-// (e.g. on upstream early 401 or chunked trailers) for keep-alive reuse.
+// directly and WITHOUT holding any mutex across blocking Read() calls. On early upstream
+// response (e.g. 401/413 while the client paused mid-body), Detach() interrupts any blocked
+// Transport read via an immediate conn read deadline so forwardGatewayRequest never hangs.
 type detachableBody struct {
+	r    io.Reader
+	conn net.Conn
+
 	mu       sync.Mutex
-	r        io.Reader
 	detached bool
+	inRead   bool
+	readDone chan struct{}
+	sawEOF   bool
+}
+
+func newDetachableBody(r io.Reader, conn net.Conn) *detachableBody {
+	return &detachableBody{r: r, conn: conn}
 }
 
 func (d *detachableBody) Read(p []byte) (int, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.detached {
+		d.mu.Unlock()
 		return 0, io.EOF
 	}
-	return d.r.Read(p)
+	d.inRead = true
+	doneCh := make(chan struct{})
+	d.readDone = doneCh
+	d.mu.Unlock()
+
+	n, err := d.r.Read(p)
+
+	d.mu.Lock()
+	if errors.Is(err, io.EOF) {
+		d.sawEOF = true
+	}
+	d.inRead = false
+	d.readDone = nil
+	close(doneCh)
+	detached := d.detached
+	d.mu.Unlock()
+
+	if detached && err != nil {
+		return n, io.EOF
+	}
+	return n, err
 }
 
 func (d *detachableBody) Close() error {
@@ -924,6 +1014,41 @@ func (d *detachableBody) Close() error {
 	return nil
 }
 
+// Detach stops future Transport reads and interrupts any blocked in-flight read cleanly.
+// Returns interrupted=true if a blocked read had to be interrupted via deadline (caller must close conn).
+func (d *detachableBody) Detach() (sawEOF bool, interrupted bool) {
+	d.mu.Lock()
+	d.detached = true
+	doneCh := d.readDone
+	d.mu.Unlock()
+
+	if doneCh != nil {
+		// Allow an already-buffered in-memory read to finish briefly before forcing a deadline interrupt.
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-doneCh:
+			timer.Stop()
+		case <-timer.C:
+			interrupted = true
+			if d.conn != nil {
+				_ = d.conn.SetReadDeadline(time.Now())
+			}
+			<-doneCh
+		}
+	}
+
+	d.mu.Lock()
+	sawEOF = d.sawEOF
+	d.mu.Unlock()
+	if interrupted && !sawEOF {
+		return false, true
+	}
+	if interrupted && d.conn != nil {
+		_ = d.conn.SetReadDeadline(time.Time{})
+	}
+	return sawEOF, false
+}
+
 func (ep *EgressProxy) forwardGatewayRequest(
 	ctx context.Context,
 	host string,
@@ -931,19 +1056,11 @@ func (ep *EgressProxy) forwardGatewayRequest(
 	out net.Conn,
 	upClient *http.Client,
 ) (bool, error) {
-	bodyDrained := false
+	// NOTE: Do NOT defer inReq.Body.Close(): when closed == true, handleScopedTLSGateway closes
+	// tlsConn immediately without unboundedly draining any unconsumed client body.
 	finishBody := func() bool {
-		if bodyDrained {
-			return true
-		}
-		bodyDrained = true
 		return drainAndCloseBody(out, inReq.Body, maxKeepAliveDrainBytes)
 	}
-	defer func() {
-		if !bodyDrained {
-			_ = inReq.Body.Close()
-		}
-	}()
 
 	if ep.Authorize == nil {
 		return true, writeHTTPResponse(out, http.StatusForbidden, "provider authorization unavailable")
@@ -988,7 +1105,7 @@ func (ep *EgressProxy) forwardGatewayRequest(
 	var upBody io.Reader = http.NoBody
 	var db *detachableBody
 	if inReq.Body != nil && inReq.Body != http.NoBody {
-		db = &detachableBody{r: inReq.Body}
+		db = newDetachableBody(inReq.Body, out)
 		upBody = db
 	}
 
@@ -1014,8 +1131,9 @@ func (ep *EgressProxy) forwardGatewayRequest(
 	}
 
 	resp, err := upClient.Do(upReq)
+	var bodyInterrupted bool
 	if db != nil {
-		_ = db.Close()
+		_, bodyInterrupted = db.Detach()
 	}
 	if err != nil {
 		return true, writeHTTPResponse(out, http.StatusBadGateway, "upstream request failed")
@@ -1024,7 +1142,8 @@ func (ep *EgressProxy) forwardGatewayRequest(
 
 	// Ensure any unread client request body (e.g. upstream early 401 or chunked trailing CRLF/trailers)
 	// is cleanly drained BEFORE deciding whether the keep-alive TLS connection can be reused.
-	canReuse := !inReq.Close && finishBody()
+	// If the client was paused mid-body (bodyInterrupted), skip draining and close immediately.
+	canReuse := !inReq.Close && !bodyInterrupted && finishBody()
 
 	// Stream response headers and body directly back over TLS (supports SSE chunked streaming).
 	if err := writeStreamedResponse(out, inReq.Method, resp, !canReuse); err != nil {
@@ -1034,7 +1153,7 @@ func (ep *EgressProxy) forwardGatewayRequest(
 }
 
 func (ep *EgressProxy) handlePlainHTTP(ctx context.Context, client net.Conn, req *http.Request) {
-	defer req.Body.Close()
+	// Strictly one-shot (Connection: close): do NOT defer req.Body.Close() (avoids unbounded drain).
 	if req.URL.Scheme != "" && !strings.EqualFold(req.URL.Scheme, "http") {
 		ep.notifyBlocked(req.Host, 0, "non_http_scheme")
 		writeProxyError(client, http.StatusForbidden, "only http scheme is allowed")

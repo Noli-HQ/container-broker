@@ -75,9 +75,9 @@ type FSReaddirResponse struct {
 	OK         bool         `json:"ok"`
 	Error      string       `json:"error,omitempty"`
 	ErrorCode  string       `json:"error_code,omitempty"`
-	Entries    []FSDirEntry `json:"entries,omitempty"`
+	Entries    []FSDirEntry `json:"entries"`
 	NextCursor string       `json:"next_cursor,omitempty"`
-	Truncated  bool         `json:"truncated,omitempty"`
+	Truncated  bool         `json:"truncated"`
 }
 
 type FSReadRequest struct {
@@ -92,10 +92,10 @@ type FSReadHeader struct {
 	OK         bool   `json:"ok"`
 	Error      string `json:"error,omitempty"`
 	ErrorCode  string `json:"error_code,omitempty"`
-	BytesRead  int    `json:"bytes_read,omitempty"`
-	TotalSize  int64  `json:"total_size,omitempty"`
-	NextOffset int64  `json:"next_offset,omitempty"`
-	EOF        bool   `json:"eof,omitempty"`
+	BytesRead  int    `json:"bytes_read"`
+	TotalSize  int64  `json:"total_size"`
+	NextOffset int64  `json:"next_offset"`
+	EOF        bool   `json:"eof"`
 	MtimeMs    int64  `json:"mtime_ms,omitempty"`
 	Dev        uint64 `json:"dev,omitempty"`
 	Ino        uint64 `json:"ino,omitempty"`
@@ -311,18 +311,21 @@ func (r *ConfinedRoot) Readdir(req FSReaddirRequest) FSReaddirResponse {
 		kind string
 	}
 	var collected []rawEntry
+	examined := 0
 	scanTruncated := false
 	for {
 		batch, rerr := f.ReadDir(1024)
 		for _, de := range batch {
+			// Count EVERY examined entry (including skipped invalid names) toward the scan budget.
+			if examined >= MaxFSReaddirScanEntries {
+				scanTruncated = true
+				break
+			}
+			examined++
 			name := de.Name()
 			if ValidateSingleSegment(name) != nil {
 				// Skip invalid / non-UTF8 / separator-containing names rather than aborting.
 				continue
-			}
-			if len(collected) >= MaxFSReaddirScanEntries {
-				scanTruncated = true
-				break
 			}
 			collected = append(collected, rawEntry{
 				name: name,
@@ -337,7 +340,7 @@ func (r *ConfinedRoot) Readdir(req FSReaddirRequest) FSReaddirResponse {
 				break
 			}
 			code, msg := classifyFSError(rerr)
-			return FSReaddirResponse{OK: false, ErrorCode: code, Error: msg}
+			return FSReaddirResponse{OK: false, ErrorCode: code, Error: msg, Entries: []FSDirEntry{}}
 		}
 		if len(batch) == 0 {
 			break
@@ -393,19 +396,43 @@ func (r *ConfinedRoot) Readdir(req FSReaddirRequest) FSReaddirResponse {
 		resp.NextCursor = entries[len(entries)-1].Name
 	}
 
-	// Enforce 1 MiB JSON response cap by trimming page entries if needed.
-	for len(resp.Entries) > 0 {
-		raw, merr := json.Marshal(resp)
-		if merr == nil && len(raw)+1 <= MaxFSReaddirResponseBytes {
-			break
+	// Enforce 1 MiB JSON response cap in O(log N) via binary search rather than O(N^2) 1-by-1 trimming.
+	fits := func(n int) bool {
+		cand := resp
+		cand.Entries = entries[:n]
+		if n < len(entries) {
+			cand.Truncated = true
+			if n > 0 {
+				cand.NextCursor = cand.Entries[n-1].Name
+			} else {
+				cand.NextCursor = ""
+			}
 		}
-		resp.Entries = resp.Entries[:len(resp.Entries)-1]
+		raw, merr := json.Marshal(cand)
+		return merr == nil && len(raw)+1 <= MaxFSReaddirResponseBytes
+	}
+	if len(entries) > 0 && !fits(len(entries)) {
+		lo, hi := 0, len(entries)-1
+		best := 0
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			if fits(mid) {
+				best = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		resp.Entries = entries[:best]
 		resp.Truncated = true
-		if len(resp.Entries) > 0 {
-			resp.NextCursor = resp.Entries[len(resp.Entries)-1].Name
+		if best > 0 {
+			resp.NextCursor = resp.Entries[best-1].Name
 		} else {
 			resp.NextCursor = ""
 		}
+	}
+	if resp.Entries == nil {
+		resp.Entries = []FSDirEntry{}
 	}
 	return resp
 }

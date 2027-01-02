@@ -21,11 +21,15 @@ import (
 )
 
 const (
-	defaultBridgeUser   = "65532:1000"
-	defaultFSIdleTTL    = 60 * time.Second
-	streamHeaderTimeout = 5 * time.Second
-	heartbeatInterval   = 15 * time.Second
-	heartbeatPingLimit  = 10 * time.Second
+	defaultBridgeUser                 = "65532:1000"
+	reservedBridgeUID          uint64 = 65532
+	defaultFSIdleTTL                  = 60 * time.Second
+	streamHeaderTimeout               = 5 * time.Second
+	heartbeatInterval                 = 15 * time.Second
+	heartbeatPingLimit                = 10 * time.Second
+	maxControlRequestLineBytes        = 512 * 1024
+	defaultBulkBackoffBase            = 100 * time.Millisecond
+	maxBulkBackoff                    = 5 * time.Second
 )
 
 // ControlRequest is the single JSON line sent by Node or `noli-container-broker exec-stdio`
@@ -149,11 +153,15 @@ type attachedContainer struct {
 	controlExecID  string
 	controlSession *yamux.Session
 
-	bulkMu         sync.Mutex
-	bulkExecID     string
-	bulkSession    *yamux.Session
-	bulkCancel     context.CancelFunc
-	bulkRecovering bool
+	bulkMu            sync.Mutex
+	bulkExecID        string
+	bulkSession       *yamux.Session
+	bulkCancel        context.CancelFunc
+	bulkRecoverCh     chan struct{}
+	bulkRecoverErr    error
+	bulkRecoverCode   string
+	bulkFailStreak    int
+	bulkLastRecovered time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -167,18 +175,23 @@ type attachedContainer struct {
 	activeWake        chan struct{}
 
 	// Lazy single-flight fs-serve state.
-	fsMu        sync.Mutex
-	fsSession   *yamux.Session
-	fsRawConn   io.Closer
-	fsExecID    string
-	fsGen       uint64
-	fsStarting  chan struct{}
-	fsActive    int
-	fsIdleTimer *time.Timer
+	fsMu                sync.Mutex
+	fsSession           *yamux.Session
+	fsRawConn           io.Closer
+	fsExecID            string
+	fsPID               int
+	fsGen               uint64
+	fsStarting          chan struct{}
+	fsActive            int
+	fsTailActive        int
+	fsIdleTimer         *time.Timer
+	fsPendingKillExecID string
+	fsPendingKillPID    int
 
 	// Cookie-safe local preview bindings.
-	previewMu sync.Mutex
-	previews  map[int]*previewBinding
+	previewMu          sync.Mutex
+	previews           map[int]*previewBinding
+	previewHeadPending atomic.Int64
 }
 
 func (ac *attachedContainer) notifyActive() {
@@ -249,8 +262,10 @@ type Broker struct {
 	ReportGitPushResult func(context.Context, GitPushResultRequest) error
 	FSIdleTTL           time.Duration
 
-	// Test hook to override fs-serve spawning without requiring a real Docker Engine.
-	spawnFSServeHook func(ctx context.Context, ac *attachedContainer) (string, *yamux.Session, io.Closer, error)
+	// Test hooks to override fs-serve spawning/cleanup and bulk recovery backoff without real Docker.
+	spawnFSServeHook        func(ctx context.Context, ac *attachedContainer) (string, int, *yamux.Session, io.Closer, error)
+	killFSExecHook          func(ctx context.Context, ac *attachedContainer, execID string, pid int) bool
+	bulkRecoveryBackoffBase time.Duration
 
 	mu          sync.RWMutex
 	preparedCAs map[string]preparedCAEntry    // key: threadID (latest generation only)
@@ -308,14 +323,14 @@ func isStrictPositiveDecimal(s string) bool {
 	return true
 }
 
-// validateHarnessUser enforces strict non-root numeric uid:gid distinct from bridgeUID.
+// validateHarnessUser enforces strict non-root numeric uid:gid distinct from bridgeUID and reserved UID 65532.
 func validateHarnessUser(spec string, bridgeUID uint64) error {
 	uid, _, err := parseNumericUser(spec)
 	if err != nil {
 		return err
 	}
-	if uid == bridgeUID {
-		return fmt.Errorf("harness_user uid %d must not equal bridge uid %d", uid, bridgeUID)
+	if uid == bridgeUID || uid == reservedBridgeUID {
+		return fmt.Errorf("harness_user uid %d must not equal bridge uid %d or reserved uid %d", uid, bridgeUID, reservedBridgeUID)
 	}
 	return nil
 }
@@ -397,7 +412,7 @@ func (b *Broker) handleControlConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	br := bufio.NewReaderSize(conn, 64*1024)
 	var req ControlRequest
-	if err := containerbridge.ReadJSONLine(br, 128*1024, &req); err != nil {
+	if err := containerbridge.ReadJSONLine(br, maxControlRequestLineBytes, &req); err != nil {
 		_ = containerbridge.WriteJSONLine(conn, ControlResponse{OK: false, Error: err.Error()})
 		return
 	}
@@ -530,20 +545,42 @@ func (b *Broker) handleAttach(parentCtx context.Context, req ControlRequest) Con
 			existing.policy.Update(req.AllowedHosts, req.GatewayHosts, req.GitHosts)
 			bulkSess := existing.getBulkSession()
 			if bulkSess == nil || bulkSess.IsClosed() {
-				// Bulk lane degraded earlier while control stayed healthy: try recovering bulk in-place.
-				if b.Docker != nil {
-					_ = b.recoverBulkLaneSync(parentCtx, existing)
+				// Bulk lane degraded earlier while control stayed healthy: single-flight recover bulk
+				// in-place WITHOUT tearing down healthy control/MCP/active execs.
+				if b.Docker == nil {
+					return ControlResponse{
+						OK:        false,
+						ErrorCode: "bulk_lane_degraded",
+						Error:     "bulk lane unavailable while control lane remains healthy",
+					}
+				}
+				errCode, recErr := b.recoverBulkLaneSync(parentCtx, existing)
+				if recErr != nil {
+					if errCode == "port_squat" || errCode == "version_mismatch" {
+						b.detachActive(req.ThreadID)
+						tainted, reason := taintFromBridgeErrorCode(errCode)
+						return ControlResponse{
+							OK:          false,
+							Error:       recErr.Error(),
+							ErrorCode:   errCode,
+							Tainted:     tainted,
+							TaintReason: reason,
+						}
+					}
+					return ControlResponse{
+						OK:        false,
+						ErrorCode: "bulk_lane_degraded",
+						Error:     recErr.Error(),
+					}
 				}
 			}
-			if bs := existing.getBulkSession(); bs != nil && !bs.IsClosed() {
-				return ControlResponse{
-					OK:                true,
-					ControlAPIVersion: containerbridge.ControlAPIVersion,
-					ProtocolVersion:   containerbridge.BridgeProtocolVersion,
-					CAPem:             string(existing.ca.CertPEM),
-					BridgeVersion:     existing.bridgeVersion,
-					Capabilities:      brokerCapabilitiesMap(existing.capabilities),
-				}
+			return ControlResponse{
+				OK:                true,
+				ControlAPIVersion: containerbridge.ControlAPIVersion,
+				ProtocolVersion:   containerbridge.BridgeProtocolVersion,
+				CAPem:             string(existing.ca.CertPEM),
+				BridgeVersion:     existing.bridgeVersion,
+				Capabilities:      brokerCapabilitiesMap(existing.capabilities),
 			}
 		}
 	}
@@ -628,29 +665,30 @@ func (b *Broker) handleAttach(parentCtx context.Context, req ControlRequest) Con
 		caps = controlHello.Capabilities
 	}
 	ac := &attachedContainer{
-		threadID:       req.ThreadID,
-		containerID:    req.ContainerID,
-		generation:     req.Generation,
-		bridgeVersion:  controlHello.BridgeVersion,
-		bridgeUser:     bridgeUser,
-		bridgeUID:      bridgeUID,
-		harnessUser:    req.HarnessUser,
-		fsRoots:        fsRoots,
-		capabilities:   append([]string(nil), caps...),
-		ca:             ca,
-		policy:         policy,
-		proxy:          proxy,
-		gateway:        gw,
-		blocked:        blocked,
-		controlExecID:  controlExecID,
-		controlSession: controlSess,
-		bulkExecID:     bulkExecID,
-		bulkSession:    bulkSess,
-		bulkCancel:     bulkCancel,
-		ctx:            ctx,
-		cancel:         cancel,
-		activeWake:     make(chan struct{}, 1),
-		previews:       make(map[int]*previewBinding),
+		threadID:          req.ThreadID,
+		containerID:       req.ContainerID,
+		generation:        req.Generation,
+		bridgeVersion:     controlHello.BridgeVersion,
+		bridgeUser:        bridgeUser,
+		bridgeUID:         bridgeUID,
+		harnessUser:       req.HarnessUser,
+		fsRoots:           fsRoots,
+		capabilities:      append([]string(nil), caps...),
+		ca:                ca,
+		policy:            policy,
+		proxy:             proxy,
+		gateway:           gw,
+		blocked:           blocked,
+		controlExecID:     controlExecID,
+		controlSession:    controlSess,
+		bulkExecID:        bulkExecID,
+		bulkSession:       bulkSess,
+		bulkCancel:        bulkCancel,
+		bulkLastRecovered: time.Now(),
+		ctx:               ctx,
+		cancel:            cancel,
+		activeWake:        make(chan struct{}, 1),
+		previews:          make(map[int]*previewBinding),
 	}
 
 	b.mu.Lock()
@@ -748,67 +786,138 @@ func (b *Broker) openLane(
 	return execID, sess, hello, nil
 }
 
-func (b *Broker) recoverBulkLaneSync(parentCtx context.Context, ac *attachedContainer) error {
+func (b *Broker) bulkBackoffDuration(streak int) time.Duration {
+	if streak <= 0 {
+		return 0
+	}
+	base := b.bulkRecoveryBackoffBase
+	if base <= 0 {
+		base = defaultBulkBackoffBase
+	}
+	shift := streak - 1
+	if shift > 6 {
+		shift = 6
+	}
+	d := base << shift
+	if d > maxBulkBackoff {
+		return maxBulkBackoff
+	}
+	return d
+}
+
+// recoverBulkLaneSync performs single-flight recovery of LaneBulk so concurrent handleAttach calls
+// await the in-flight recovery instead of detaching healthy control/MCP/active execs.
+func (b *Broker) recoverBulkLaneSync(parentCtx context.Context, ac *attachedContainer) (string, error) {
 	if ac.ctx == nil || ac.ctx.Err() != nil || b.Docker == nil {
-		return errors.New("container closed or docker unavailable")
+		return "", errors.New("container closed or docker unavailable")
 	}
+
 	ac.bulkMu.Lock()
-	if ac.bulkRecovering {
-		ac.bulkMu.Unlock()
-		return errors.New("bulk lane recovery already in progress")
-	}
 	if ac.bulkSession != nil && !ac.bulkSession.IsClosed() {
 		ac.bulkMu.Unlock()
-		return nil
+		return "", nil
 	}
+	if ac.bulkRecoverCh != nil {
+		waitCh := ac.bulkRecoverCh
+		ac.bulkMu.Unlock()
+		select {
+		case <-waitCh:
+		case <-parentCtx.Done():
+			return "", parentCtx.Err()
+		case <-ac.ctx.Done():
+			return "", ac.ctx.Err()
+		}
+		ac.bulkMu.Lock()
+		if ac.bulkSession != nil && !ac.bulkSession.IsClosed() {
+			ac.bulkMu.Unlock()
+			return "", nil
+		}
+		code, err := ac.bulkRecoverCode, ac.bulkRecoverErr
+		ac.bulkMu.Unlock()
+		if err == nil {
+			err = errors.New("bulk lane recovery did not produce a live session")
+		}
+		return code, err
+	}
+
 	oldExecID := ac.bulkExecID
-	ac.bulkRecovering = true
+	streak := ac.bulkFailStreak
+	recoverCh := make(chan struct{})
+	ac.bulkRecoverCh = recoverCh
+	ac.bulkRecoverErr = nil
+	ac.bulkRecoverCode = ""
 	ac.bulkMu.Unlock()
 
-	defer func() {
+	finishErr := func(code string, err error) (string, error) {
 		ac.bulkMu.Lock()
-		ac.bulkRecovering = false
+		ac.bulkFailStreak++
+		ac.bulkRecoverCode = code
+		ac.bulkRecoverErr = err
+		ac.bulkRecoverCh = nil
+		close(recoverCh)
 		ac.bulkMu.Unlock()
-	}()
+		return code, err
+	}
+
+	if backoff := b.bulkBackoffDuration(streak); backoff > 0 {
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-parentCtx.Done():
+			timer.Stop()
+			return finishErr("", parentCtx.Err())
+		case <-ac.ctx.Done():
+			timer.Stop()
+			return finishErr("", ac.ctx.Err())
+		}
+	}
 
 	if oldExecID != "" {
 		b.waitExecExit(oldExecID)
 	}
 	if ac.ctx.Err() != nil {
-		return ac.ctx.Err()
+		return finishErr("", ac.ctx.Err())
 	}
 
 	dialCtx, cancelDial := context.WithTimeout(parentCtx, 10*time.Second)
-	defer cancelDial()
-	newExecID, newSess, _, err := b.openLane(
+	newExecID, newSess, bulkHello, err := b.openLane(
 		dialCtx, ac.containerID, ac.bridgeUser, ac.generation,
 		containerbridge.LaneBulk, containerbridge.DefaultEgressPort, containerbridge.DefaultGatewayPort,
 	)
+	cancelDial()
 	if err != nil {
-		return err
+		return finishErr(bulkHello.ErrorCode, err)
 	}
 	if ac.ctx.Err() != nil {
 		_ = newSess.Close()
 		b.waitExecExit(newExecID)
-		return ac.ctx.Err()
+		return finishErr("", ac.ctx.Err())
 	}
 
 	bulkCtx, bulkCancel := context.WithCancel(ac.ctx)
 	ac.bulkMu.Lock()
 	if ac.ctx.Err() != nil {
+		ac.bulkRecoverErr = ac.ctx.Err()
+		ac.bulkRecoverCh = nil
+		close(recoverCh)
 		ac.bulkMu.Unlock()
 		bulkCancel()
 		_ = newSess.Close()
 		b.waitExecExit(newExecID)
-		return ac.ctx.Err()
+		return "", ac.ctx.Err()
 	}
 	ac.bulkExecID = newExecID
 	ac.bulkSession = newSess
 	ac.bulkCancel = bulkCancel
+	ac.bulkLastRecovered = time.Now()
+	ac.bulkRecoverErr = nil
+	ac.bulkRecoverCode = ""
+	ac.bulkRecoverCh = nil
+	close(recoverCh)
 	ac.bulkMu.Unlock()
 
 	go b.serveLane(bulkCtx, ac, newSess, containerbridge.LaneBulk)
-	return nil
+	return "", nil
 }
 
 func (b *Broker) serveLane(laneCtx context.Context, ac *attachedContainer, sess *yamux.Session, lane containerbridge.Lane) {
@@ -826,30 +935,41 @@ func (b *Broker) serveLane(laneCtx context.Context, ac *attachedContainer, sess 
 
 		// Amendment #4 (True Bulk-Lane Failure Isolation):
 		// Dropping LaneBulk MUST NOT call ac.close(), remove the attachment, or kill LaneControl/MCP/active execs!
+		// Check ac.bulkSession == sess under ac.bulkMu FIRST so a stale exiting session never tears down
+		// a newly recovered bulk session's preview listeners or active connections.
 		_ = sess.Close()
-		ac.closePreviewBindings()
-		if ac.policy != nil {
-			ac.policy.CloseAll()
-		}
-
 		var prevCancel context.CancelFunc
+		isCurrent := false
 		shouldRecover := false
 		ac.bulkMu.Lock()
 		if ac.bulkSession == sess {
+			isCurrent = true
 			ac.bulkSession = nil
 			prevCancel = ac.bulkCancel
 			ac.bulkCancel = nil
-			if ac.ctx != nil && ac.ctx.Err() == nil && ac.controlSession != nil && !ac.controlSession.IsClosed() && b.Docker != nil && !ac.bulkRecovering {
+			if !ac.bulkLastRecovered.IsZero() && time.Since(ac.bulkLastRecovered) > 30*time.Second {
+				ac.bulkFailStreak = 0
+			} else {
+				ac.bulkFailStreak++
+			}
+			if ac.ctx != nil && ac.ctx.Err() == nil && ac.controlSession != nil && !ac.controlSession.IsClosed() && b.Docker != nil && ac.bulkRecoverCh == nil {
 				shouldRecover = true
 			}
 		}
 		ac.bulkMu.Unlock()
-		if prevCancel != nil {
-			prevCancel()
+
+		if isCurrent {
+			if prevCancel != nil {
+				prevCancel()
+			}
+			ac.closePreviewBindings()
+			if ac.policy != nil {
+				ac.policy.CloseAll()
+			}
 		}
 		if shouldRecover {
 			go func() {
-				_ = b.recoverBulkLaneSync(ac.ctx, ac)
+				_, _ = b.recoverBulkLaneSync(ac.ctx, ac)
 			}()
 		}
 	}()
@@ -1155,6 +1275,11 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		return
 	}
 
+	type execOutboundFrame struct {
+		kind    byte
+		payload []byte
+	}
+
 	var stubWriteMu sync.Mutex
 	writeToStub := func(kind byte, payload []byte) error {
 		stubWriteMu.Lock()
@@ -1163,13 +1288,20 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 	}
 
 	var execWriteMu sync.Mutex
-	writeToExec := func(kind byte, payload []byte) error {
-		execWriteMu.Lock()
-		defer execWriteMu.Unlock()
-		return containerbridge.WriteExecFrame(rawExec, kind, payload)
+	execDone := make(chan struct{})
+	var execDoneOnce sync.Once
+	stopExec := func() {
+		execDoneOnce.Do(func() {
+			close(execDone)
+		})
 	}
+	defer stopExec()
+	abortCh := make(chan struct{})
+	toExecCh := make(chan execOutboundFrame, 64)
 
 	// Single-owner teardown for detach or client disconnect before exit.
+	// Interrupts any blocked Docker write FIRST via SetWriteDeadline(time.Now()) BEFORE acquiring
+	// execWriteMu so a SIGSTOP'd noli-bridge run can never deadlock detach or teardown.
 	var terminateOnce sync.Once
 	var aborted atomic.Bool
 	terminateSig := "TERM"
@@ -1179,20 +1311,20 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 	terminateExec := func(closeClient bool) {
 		terminateOnce.Do(func() {
 			aborted.Store(true)
+			close(abortCh)
+			_ = rawExec.SetWriteDeadline(time.Now())
+			if closeClient {
+				_ = conn.Close()
+			}
 			execWriteMu.Lock()
 			_ = rawExec.SetWriteDeadline(time.Now().Add(1 * time.Second))
 			_ = containerbridge.WriteExecFrame(rawExec, containerbridge.ExecFrameSignal, []byte(terminateSig))
 			_ = rawExec.SetWriteDeadline(time.Time{})
 			execWriteMu.Unlock()
 			_ = rawExec.Close()
-			if closeClient {
-				_ = conn.Close()
-			}
 		})
 	}
 
-	execDone := make(chan struct{})
-	defer close(execDone)
 	go func() {
 		select {
 		case <-execCtx.Done():
@@ -1201,8 +1333,29 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		}
 	}()
 
+	// Dedicated Docker writer goroutine decoupled from client stdin reads.
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-execDone:
+				return
+			case <-abortCh:
+				return
+			case f := <-toExecCh:
+				execWriteMu.Lock()
+				err := containerbridge.WriteExecFrame(rawExec, f.kind, f.payload)
+				execWriteMu.Unlock()
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
+
 	var gotExit atomic.Bool
-	// Relay stdin / EOF / signal / resize frames from host client to in-container `noli-bridge run`.
+	// Relay stdin / EOF / signal / resize frames from host client without ever blocking on Docker writes.
 	go func() {
 		for {
 			kind, payload, err := containerbridge.ReadExecFrame(br)
@@ -1214,13 +1367,21 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 			}
 			switch kind {
 			case containerbridge.ExecFrameStdin, containerbridge.ExecFrameEOF, containerbridge.ExecFrameSignal:
-				if err := writeToExec(kind, payload); err != nil {
+				select {
+				case toExecCh <- execOutboundFrame{kind: kind, payload: payload}:
+				case <-execDone:
+					return
+				case <-abortCh:
 					return
 				}
 			case containerbridge.ExecFrameResize:
 				if req.TTY {
 					if _, _, perr := containerbridge.ParseExecResizePayload(payload); perr == nil {
-						if err := writeToExec(kind, payload); err != nil {
+						select {
+						case toExecCh <- execOutboundFrame{kind: kind, payload: payload}:
+						case <-execDone:
+							return
+						case <-abortCh:
 							return
 						}
 					}
@@ -1251,11 +1412,20 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		}
 	}
 
-	if !gotExit.Load() {
+	// Mark gotExit BEFORE returning on unexpected bridge EOF so stdin-relay never races
+	// terminateExec(false) against defer rawExec.Close().
+	wasNormalExit := gotExit.Swap(true)
+	if !wasNormalExit {
 		var codeBuf [4]byte
 		binary.BigEndian.PutUint32(codeBuf[:], uint32(1))
 		_ = writeToStub(containerbridge.ExecFrameExit, codeBuf[:])
 	}
+
+	// Unblock writer goroutine cleanly before returning.
+	stopExec()
+	_ = rawExec.SetWriteDeadline(time.Now())
+	_ = rawExec.Close()
+	<-writerDone
 
 	// Amendment #7: only pay ExecInspect latency on abort/disconnect teardown, not fast normal exits.
 	if aborted.Load() {

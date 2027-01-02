@@ -58,3 +58,7 @@ func exitCodeFromWaitErr(waitErr error) int {
 	}
 	return 1
 }
+
+func runKillFS(_ []string) int {
+	return 1
+}

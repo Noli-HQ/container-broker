@@ -20,6 +20,7 @@ import (
 
 const (
 	maxPreviewBindingsPerContainer = 16
+	maxPendingPreviewHeadReaders   = 64
 	dialLocalBrokerTimeout         = 6 * time.Second
 	previewFirstHeadTimeout        = 10 * time.Second
 	previewMaxFirstHeadBytes       = 64 * 1024
@@ -146,7 +147,11 @@ func (b *Broker) openDialLocalStream(
 		_ = st.SetReadDeadline(time.Now())
 		_ = st.Close()
 		release()
-		return nil, nil, containerbridge.DialLocalResult{}, nil, "dial_timeout", fmt.Errorf("read dial_local result: %w", err)
+		errCode := "dial_failed"
+		if isTimeoutErr(err) {
+			errCode = "dial_timeout"
+		}
+		return nil, nil, containerbridge.DialLocalResult{}, nil, errCode, fmt.Errorf("read dial_local result: %w", err)
 	}
 	_ = st.SetDeadline(time.Time{})
 
@@ -364,11 +369,27 @@ func (b *Broker) handlePreviewConn(ac *attachedContainer, binding *previewBindin
 		ac.previewMu.Unlock()
 	}()
 
+	// Bound pending preview HTTP-head readers so slowloris connections cannot pile up unbounded goroutines.
+	if ac.previewHeadPending.Add(1) > maxPendingPreviewHeadReaders {
+		ac.previewHeadPending.Add(-1)
+		_ = writePlainHTTPResponse(clientConn, 503, "Service Unavailable", "too many pending preview connections")
+		return
+	}
+	headPendingReleased := false
+	releaseHeadPending := func() {
+		if !headPendingReleased {
+			headPendingReleased = true
+			ac.previewHeadPending.Add(-1)
+		}
+	}
+	defer releaseHeadPending()
+
 	// Read raw first HTTP/1.1 request head (<= 64 KiB, 10s deadline) preserving exact bytes for WS/HMR/SSE.
 	_ = clientConn.SetReadDeadline(time.Now().Add(previewFirstHeadTimeout))
 	clientBR := bufio.NewReaderSize(clientConn, 32*1024)
 	headBuf, hostVal, err := readFirstHTTPHeadAndHost(clientBR, previewMaxFirstHeadBytes)
 	_ = clientConn.SetReadDeadline(time.Time{})
+	releaseHeadPending()
 	if err != nil {
 		_ = writePlainHTTPResponse(clientConn, 400, "Bad Request", err.Error())
 		return
@@ -426,11 +447,19 @@ func readFirstHTTPHeadAndHost(br *bufio.Reader, maxBytes int) ([]byte, string, e
 		if len(trimmed) == 0 {
 			break
 		}
+		// Reject obs-fold (leading SP/HTAB) and whitespace before ':' (RFC 7230 §3.2.4).
+		if trimmed[0] == ' ' || trimmed[0] == '\t' {
+			return nil, "", errors.New("obsolete header folding rejected")
+		}
 		colon := bytes.IndexByte(trimmed, ':')
 		if colon <= 0 {
 			return nil, "", errors.New("malformed HTTP header")
 		}
-		name := strings.ToLower(string(trimmed[:colon]))
+		rawName := trimmed[:colon]
+		if bytes.ContainsAny(rawName, " \t") {
+			return nil, "", errors.New("whitespace before header colon rejected")
+		}
+		name := strings.ToLower(string(rawName))
 		if name == "host" {
 			if hostFound {
 				return nil, "", errors.New("duplicate Host header")

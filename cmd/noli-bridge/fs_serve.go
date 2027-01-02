@@ -130,6 +130,7 @@ func runFSServeIO(roots map[string]*containerbridge.ConfinedRoot, in io.Reader, 
 		MaxVersion:      containerbridge.MaxProtocolVersion,
 		BridgeVersion:   version,
 		Lane:            containerbridge.LaneFS,
+		PID:             os.Getpid(),
 		Capabilities:    bridgeCapabilities(),
 	}); err != nil {
 		return 1

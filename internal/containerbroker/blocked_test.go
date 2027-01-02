@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -203,5 +204,92 @@ func TestBlockedWatchControlOpSnapshotFollowDisconnectAndGenerationMismatch(t *t
 	case <-reconnDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("follow:true blocked_watch did not exit on attachment detach")
+	}
+}
+
+func TestBlockedHostTrackerConcurrentRecordSnapshotRaceStress(t *testing.T) {
+	tr := newBlockedHostTracker(1)
+	defer tr.Close()
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				tr.Record(fmt.Sprintf("h-%d-%d.example.com", id, i%70), 443, "egress_not_allowed")
+			}
+		}(g)
+	}
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				entries, _ := tr.Snapshot()
+				if len(entries) > maxBlockedHostEntries {
+					t.Errorf("snapshot exceeded max entries: %d", len(entries))
+				}
+				for _, e := range entries {
+					_ = len(e.LastAt)
+				}
+			}
+		}()
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+func TestBlockedWatchSlowClientTerminatesOnCancelAndDetach(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	tracker := newBlockedHostTracker(1)
+	acCtx, acCancel := context.WithCancel(context.Background())
+	defer acCancel()
+
+	ac := &attachedContainer{
+		threadID:    "t-bw-slow",
+		containerID: "cid-slow",
+		generation:  1,
+		blocked:     tracker,
+		ctx:         acCtx,
+		cancel:      acCancel,
+	}
+	broker := &Broker{
+		Version:     "test",
+		preparedCAs: make(map[string]preparedCAEntry),
+		containers:  map[string]*attachedContainer{"t-bw-slow": ac},
+	}
+
+	// net.Pipe() is completely unbuffered, so when the client stops reading, broker's Write blocks
+	// unless cancel-driven SetWriteDeadline(time.Now()) interrupts it!
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		broker.handleControlConn(ctx, c2)
+	}()
+	_ = containerbridge.WriteJSONLine(c1, ControlRequest{Op: "blocked_watch", ThreadID: "t-bw-slow", Generation: 1, Follow: true})
+	// Intentionally DO NOT read the snapshot from c1 (stalled client!), then cancel ctx.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked_watch stayed pinned on stalled/non-reading control client after cancel")
 	}
 }

@@ -110,6 +110,7 @@ type BridgeHello struct {
 	MaxVersion       int      `json:"max_version"`
 	BridgeVersion    string   `json:"bridge_version"`
 	Lane             Lane     `json:"lane"`
+	PID              int      `json:"pid,omitempty"`
 	BoundPort        int      `json:"bound_port,omitempty"`
 	BoundGatewayPort int      `json:"bound_gateway_port,omitempty"`
 	Capabilities     []string `json:"capabilities,omitempty"`

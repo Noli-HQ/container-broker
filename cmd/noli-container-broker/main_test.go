@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Noli-HQ/container-broker/internal/containerbridge"
 	"github.com/Noli-HQ/container-broker/internal/containerbroker"
@@ -256,5 +258,94 @@ func TestExecStdioArgvModeCompatibility(t *testing.T) {
 	}
 	if string(got.stdin) != "argv-stdin" {
 		t.Fatalf("argv mode stdin mismatch: %q", string(got.stdin))
+	}
+}
+
+func TestExecStdioSpecStdin240KiBAndSecretFreeBrokerReject(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix control socket test helper")
+	}
+	const secretToken = "SUPER-SECRET-TOKEN-DO-NOT-REFLECT-777"
+
+	// 1. Broker rejecting --spec-stdin with a secret in resp.Error must NOT reflect resp.Error to stderr!
+	dir, err := os.MkdirTemp("/tmp", "noli-cli-rej-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	rejSock := filepath.Join(dir, "rej.sock")
+	ln, err := net.Listen("unix", rejSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var req containerbroker.ControlRequest
+		_ = containerbridge.ReadJSONLine(bufio.NewReader(conn), 512*1024, &req)
+		_ = containerbridge.WriteJSONLine(conn, containerbroker.ControlResponse{
+			OK:        false,
+			ErrorCode: "not_attached",
+			Error:     "backend leaked " + secretToken,
+		})
+	}()
+
+	var out, errBuf bytes.Buffer
+	rc := runExecStdioIO(
+		[]string{"--control", rejSock, "--thread", "t-rej", "--spec-stdin"},
+		strings.NewReader(`{"env":["TOK=`+secretToken+`"],"cmd":["/bin/true"]}`+"\n"),
+		&out,
+		&errBuf,
+	)
+	if rc != 125 {
+		t.Fatalf("expected rc 125, got %d", rc)
+	}
+	if strings.Contains(errBuf.String(), secretToken) {
+		t.Fatalf("--spec-stdin echoed secret from broker rejection: %q", errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "not_attached") {
+		t.Fatalf("expected error_code reported, got %q", errBuf.String())
+	}
+
+	// 2. Real broker Serve() accepts a ~240 KiB --spec-stdin payload over the control socket
+	//    (exceeds old 128 KiB limit, fits inside new 512 KiB limit).
+	realSock := filepath.Join(dir, "real.sock")
+	broker := containerbroker.NewBroker("test", realSock, "", "/nonexistent")
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	defer srvCancel()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = broker.Serve(srvCtx)
+	}()
+	for range 50 {
+		if _, err := os.Stat(realSock); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	bigVal := strings.Repeat("Z", 240*1024)
+	spec240 := `{"env":["BIG=` + bigVal + `"],"cmd":["/bin/true"]}` + "\n"
+	errBuf.Reset()
+	rc2 := runExecStdioIO(
+		[]string{"--control", realSock, "--thread", "unattached-thread", "--spec-stdin"},
+		strings.NewReader(spec240),
+		&out,
+		&errBuf,
+	)
+	srvCancel()
+	<-srvDone
+	if rc2 != 125 {
+		t.Fatalf("expected rc 125 (not_attached) for 240 KiB spec, got %d stderr=%q", rc2, errBuf.String())
+	}
+	// Crucial check: broker parsed the 240 KiB JSON line cleanly and reached handleExecStdio ("not_attached"),
+	// rather than failing with "line exceeds limit of 131072 bytes"!
+	if !strings.Contains(errBuf.String(), "not_attached") {
+		t.Fatalf("expected 240 KiB spec to pass control line cap and return not_attached, got %q", errBuf.String())
 	}
 }

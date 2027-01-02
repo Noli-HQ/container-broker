@@ -99,7 +99,8 @@ func (gp *GatewayProxy) HandleConn(ctx context.Context, client net.Conn) {
 	if err != nil {
 		return
 	}
-	defer req.Body.Close()
+	// Do NOT defer req.Body.Close(): GatewayProxy is strictly one-shot (Connection: close),
+	// and (*http.body).Close() would unboundedly drain any unconsumed body before closing client.
 
 	// Reject CONNECT, absolute-form proxy URLs, and protocol upgrades unconditionally on 18082.
 	if req.Method == http.MethodConnect {

@@ -3,9 +3,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -87,4 +91,39 @@ func exitCodeFromWaitErr(waitErr error) int {
 		}
 	}
 	return 1
+}
+
+// runKillFS sends SIGKILL to a stopped/stalled noli-bridge fs-serve PID in the container's PID namespace
+// after verifying /proc/<pid>/cmdline belongs to fs-serve so a spoofed PID cannot target unrelated tasks.
+func runKillFS(args []string) int {
+	fs := flag.NewFlagSet("kill-fs", flag.ContinueOnError)
+	pid := fs.Int("pid", 0, "container-namespace PID of stalled fs-serve process")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *pid <= 1 || *pid == os.Getpid() {
+		return 2
+	}
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", *pid))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0 // already exited
+		}
+		return 1
+	}
+	parts := bytes.Split(cmdline, []byte{0})
+	isFSServe := false
+	for _, p := range parts {
+		if string(p) == "fs-serve" {
+			isFSServe = true
+			break
+		}
+	}
+	if !isFSServe {
+		return 1
+	}
+	if err := syscall.Kill(*pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return 1
+	}
+	return 0
 }

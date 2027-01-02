@@ -46,6 +46,8 @@ func main() {
 		os.Exit(runAgent(containerbridge.Lane(*laneStr), *port))
 	case "fs-serve":
 		os.Exit(runFSServe(os.Args[2:]))
+	case "kill-fs":
+		os.Exit(runKillFS(os.Args[2:]))
 	case "run":
 		fs := flag.NewFlagSet("run", flag.ContinueOnError)
 		tty := fs.Bool("tty", false, "allocate an in-process Linux /dev/ptmx PTY for interactive terminal sessions")

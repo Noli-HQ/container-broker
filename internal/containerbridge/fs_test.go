@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -314,5 +316,63 @@ func TestConfinedRootTailAppendAndTruncation(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("TailStream did not exit on ctx cancel")
+	}
+}
+
+func TestConfinedRootRequiredZeroAndEmptyJSONFields(t *testing.T) {
+	rootDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rootDir, "empty-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "empty.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "two.txt"), []byte("ab"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cr, err := OpenConfinedRoot(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cr.Close()
+
+	// 1. Empty directory must explicitly serialize "entries":[] and "truncated":false.
+	dirResp := cr.Readdir(FSReaddirRequest{Path: "empty-dir"})
+	rawDir, err := json.Marshal(dirResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirJSON := string(rawDir)
+	if !strings.Contains(dirJSON, `"entries":[]`) || !strings.Contains(dirJSON, `"truncated":false`) {
+		t.Fatalf("empty readdir missing required zero/empty JSON fields: %s", dirJSON)
+	}
+
+	// 2. Empty file fs_read must explicitly serialize "bytes_read":0, "total_size":0, "next_offset":0, "eof":true.
+	var emptyReadBuf bytes.Buffer
+	if err := cr.Read(FSReadRequest{Path: "empty.txt"}, &emptyReadBuf); err != nil {
+		t.Fatal(err)
+	}
+	emptyLine, err := bufio.NewReader(&emptyReadBuf).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantField := range []string{`"bytes_read":0`, `"total_size":0`, `"next_offset":0`, `"eof":true`} {
+		if !strings.Contains(emptyLine, wantField) {
+			t.Fatalf("empty fs_read JSON header missing %s: %s", wantField, emptyLine)
+		}
+	}
+
+	// 3. Partial read must explicitly serialize "eof":false.
+	var partialBuf bytes.Buffer
+	if err := cr.Read(FSReadRequest{Path: "two.txt", Offset: 0, MaxBytes: 1}, &partialBuf); err != nil {
+		t.Fatal(err)
+	}
+	partialLine, err := bufio.NewReader(&partialBuf).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(partialLine, `"eof":false`) || !strings.Contains(partialLine, `"bytes_read":1`) || !strings.Contains(partialLine, `"total_size":2`) {
+		t.Fatalf("partial fs_read JSON header missing required fields: %s", partialLine)
 	}
 }

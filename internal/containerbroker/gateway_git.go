@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Noli-HQ/container-broker/internal/containerbridge"
 )
@@ -173,13 +174,14 @@ func (c *errCapReader) Read(p []byte) (int, error) {
 }
 
 type gitRoute struct {
-	host         string
-	repoPath     string
-	endpoint     string // "info/refs" | "git-upload-pack" | "git-receive-pack"
-	service      string // "git-upload-pack" | "git-receive-pack"
-	isPush       bool
-	upstreamPath string // "/<repoPath>/<endpoint>"
-	rawQuery     string
+	host            string
+	repoPath        string // raw percent-encoded repo path as sent by client
+	endpoint        string // "info/refs" | "git-upload-pack" | "git-receive-pack"
+	service         string // "git-upload-pack" | "git-receive-pack"
+	isPush          bool
+	upstreamPath    string // unescaped path for url.URL.Path (prevents %20 -> %2520 double-encoding)
+	upstreamRawPath string // raw path for url.URL.RawPath
+	rawQuery        string
 }
 
 func hasControlChar(s string) bool {
@@ -191,45 +193,63 @@ func hasControlChar(s string) bool {
 	return false
 }
 
+func extractBestEffortGitHost(rawPath string) string {
+	if !strings.HasPrefix(rawPath, "/git/") {
+		return ""
+	}
+	rest := strings.TrimPrefix(rawPath, "/git/")
+	if slash := strings.IndexByte(rest, '/'); slash > 0 {
+		h := normalizeHost(rest[:slash])
+		if h != "" && !strings.ContainsAny(h, ":@[]") && net.ParseIP(h) == nil {
+			return h
+		}
+	}
+	return ""
+}
+
 func parseGitGatewayRoute(inReq *http.Request) (gitRoute, int, string) {
 	rawURI := inReq.RequestURI
 	if inReq.URL == nil || inReq.URL.Opaque != "" || !strings.HasPrefix(rawURI, "/git/") {
 		return gitRoute{}, http.StatusForbidden, "invalid git gateway path"
 	}
-	if strings.ContainsRune(rawURI, '#') || hasControlChar(rawURI) {
-		return gitRoute{}, http.StatusForbidden, "forbidden character in git gateway URI"
-	}
-
 	rawPath := rawURI
 	rawQuery := ""
 	if qIdx := strings.IndexByte(rawURI, '?'); qIdx >= 0 {
 		rawPath = rawURI[:qIdx]
 		rawQuery = rawURI[qIdx+1:]
 	}
+	bestHost := extractBestEffortGitHost(rawPath)
+	fail := func(status int, msg string) (gitRoute, int, string) {
+		return gitRoute{host: bestHost}, status, msg
+	}
+
+	if strings.ContainsRune(rawURI, '#') || hasControlChar(rawURI) {
+		return fail(http.StatusForbidden, "forbidden character in git gateway URI")
+	}
 
 	// Reject parser-differential encodings (%00, %2e, %2f, %5c, %3f, %23), traversal, and smuggling chars.
 	lowerPath := strings.ToLower(rawPath)
 	for _, bad := range []string{"..", "%00", "%2e", "%2f", "%5c", "%3f", "%23", "//", ";", "\\", "\x00", "@"} {
 		if strings.Contains(lowerPath, bad) {
-			return gitRoute{}, http.StatusForbidden, "forbidden sequence in git gateway path"
+			return fail(http.StatusForbidden, "forbidden sequence in git gateway path")
 		}
 	}
 
 	rest := strings.TrimPrefix(rawPath, "/git/")
 	slash := strings.IndexByte(rest, '/')
 	if slash <= 0 || slash == len(rest)-1 {
-		return gitRoute{}, http.StatusForbidden, "missing git host or repository path"
+		return fail(http.StatusForbidden, "missing git host or repository path")
 	}
 	rawHost := rest[:slash]
 	afterHost := rest[slash+1:]
 
 	// Reject userinfo, :port, and IP literals in <host>.
 	if strings.ContainsAny(rawHost, ":@[]") || net.ParseIP(rawHost) != nil {
-		return gitRoute{}, http.StatusForbidden, "invalid git host"
+		return fail(http.StatusForbidden, "invalid git host")
 	}
 	host := normalizeHost(rawHost)
 	if host == "" || net.ParseIP(host) != nil {
-		return gitRoute{}, http.StatusForbidden, "invalid git host"
+		return fail(http.StatusForbidden, "invalid git host")
 	}
 
 	var route gitRoute
@@ -244,7 +264,7 @@ func parseGitGatewayRoute(inReq *http.Request) (gitRoute, int, string) {
 			route.service = "git-receive-pack"
 			route.isPush = true
 		} else {
-			return gitRoute{}, http.StatusForbidden, "dumb HTTP or invalid info/refs query rejected"
+			return fail(http.StatusForbidden, "dumb HTTP or invalid info/refs query rejected")
 		}
 		route.repoPath = repo
 		route.endpoint = "info/refs"
@@ -252,11 +272,11 @@ func parseGitGatewayRoute(inReq *http.Request) (gitRoute, int, string) {
 
 	case inReq.Method == http.MethodPost && strings.HasSuffix(afterHost, "/git-upload-pack"):
 		if rawQuery != "" {
-			return gitRoute{}, http.StatusForbidden, "unexpected query string on git-upload-pack"
+			return fail(http.StatusForbidden, "unexpected query string on git-upload-pack")
 		}
 		ct, _, err := mime.ParseMediaType(inReq.Header.Get("Content-Type"))
 		if err != nil || ct != "application/x-git-upload-pack-request" {
-			return gitRoute{}, http.StatusForbidden, "invalid Content-Type for git-upload-pack"
+			return fail(http.StatusForbidden, "invalid Content-Type for git-upload-pack")
 		}
 		route.repoPath = strings.TrimSuffix(afterHost, "/git-upload-pack")
 		route.endpoint = "git-upload-pack"
@@ -265,14 +285,14 @@ func parseGitGatewayRoute(inReq *http.Request) (gitRoute, int, string) {
 
 	case inReq.Method == http.MethodPost && strings.HasSuffix(afterHost, "/git-receive-pack"):
 		if rawQuery != "" {
-			return gitRoute{}, http.StatusForbidden, "unexpected query string on git-receive-pack"
+			return fail(http.StatusForbidden, "unexpected query string on git-receive-pack")
 		}
-		if strings.TrimSpace(inReq.Header.Get("Content-Encoding")) != "" {
-			return gitRoute{}, http.StatusUnsupportedMediaType, "Content-Encoding is not allowed on git-receive-pack"
+		if len(inReq.Header.Values("Content-Encoding")) > 0 {
+			return fail(http.StatusUnsupportedMediaType, "Content-Encoding is not allowed on git-receive-pack")
 		}
 		ct, _, err := mime.ParseMediaType(inReq.Header.Get("Content-Type"))
 		if err != nil || ct != "application/x-git-receive-pack-request" {
-			return gitRoute{}, http.StatusForbidden, "invalid Content-Type for git-receive-pack"
+			return fail(http.StatusForbidden, "invalid Content-Type for git-receive-pack")
 		}
 		route.repoPath = strings.TrimSuffix(afterHost, "/git-receive-pack")
 		route.endpoint = "git-receive-pack"
@@ -280,27 +300,38 @@ func parseGitGatewayRoute(inReq *http.Request) (gitRoute, int, string) {
 		route.isPush = true
 
 	default:
-		return gitRoute{}, http.StatusForbidden, "unsupported Smart-HTTP git route"
+		return fail(http.StatusForbidden, "unsupported Smart-HTTP git route")
 	}
 
-	if !isValidGitRepoPath(route.repoPath) {
-		return gitRoute{}, http.StatusForbidden, "invalid git repository path"
+	unescapedRepo, ok := validateAndUnescapeGitRepoPath(route.repoPath)
+	if !ok {
+		return fail(http.StatusForbidden, "invalid git repository path")
 	}
-	route.upstreamPath = "/" + route.repoPath + "/" + route.endpoint
+	route.upstreamRawPath = "/" + route.repoPath + "/" + route.endpoint
+	route.upstreamPath = "/" + unescapedRepo + "/" + route.endpoint
 	return route, 0, ""
 }
 
-func isValidGitRepoPath(repoPath string) bool {
+func validateAndUnescapeGitRepoPath(repoPath string) (string, bool) {
 	if repoPath == "" || strings.HasPrefix(repoPath, "/") || strings.HasSuffix(repoPath, "/") {
-		return false
+		return "", false
 	}
 	parts := strings.Split(repoPath, "/")
-	for _, seg := range parts {
+	unescapedParts := make([]string, len(parts))
+	for i, seg := range parts {
 		if seg == "" || seg == "." || seg == ".." {
-			return false
+			return "", false
 		}
+		dec, err := url.PathUnescape(seg)
+		if err != nil || dec == "" || dec == "." || dec == ".." || strings.Contains(dec, "..") {
+			return "", false
+		}
+		if !utf8.ValidString(dec) || hasControlChar(dec) || strings.ContainsAny(dec, "/\\?#;@\x00") {
+			return "", false
+		}
+		unescapedParts[i] = dec
 	}
-	return true
+	return strings.Join(unescapedParts, "/"), true
 }
 
 func parseHexPktLen(hdr [4]byte) (int, bool) {
@@ -341,9 +372,9 @@ func isAllZeroOID(s string) bool {
 	return len(s) > 0
 }
 
-// isValidGitRefName enforces Git check-ref-format rules with mandatory "refs/" prefix.
+// isValidGitRefName enforces Git check-ref-format rules with valid UTF-8 and mandatory "refs/" prefix.
 func isValidGitRefName(ref string) bool {
-	if len(ref) < 6 || len(ref) > 1024 || !strings.HasPrefix(ref, "refs/") {
+	if len(ref) < 6 || len(ref) > 1024 || !strings.HasPrefix(ref, "refs/") || !utf8.ValidString(ref) {
 		return false
 	}
 	if strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") {
@@ -420,6 +451,7 @@ func parseReceivePackPreamble(body io.Reader) (receivePackPreamble, int, string)
 	oidLen := 0
 	shallowCount := 0
 	firstLine := true
+	seenRefs := make(map[string]struct{})
 
 	for {
 		isFlush, payload, st, msg := readPktLine()
@@ -430,8 +462,8 @@ func parseReceivePackPreamble(body io.Reader) (receivePackPreamble, int, string)
 			if firstLine {
 				// Case A: Bare 4-byte 0000 probe (git push > 1 MiB exceeding http.postBuffer).
 				var extra [1]byte
-				n, err := body.Read(extra[:])
-				if n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
+				n, err := io.ReadFull(body, extra[:])
+				if n > 0 || !errors.Is(err, io.EOF) {
 					return receivePackPreamble{}, http.StatusBadRequest, "unexpected bytes after leading 0000 flush"
 				}
 				out.raw = buf.Bytes()
@@ -478,16 +510,24 @@ func parseReceivePackPreamble(body io.Reader) (receivePackPreamble, int, string)
 		}
 
 		var cmdPart []byte
+		hasNul := false
 		if len(out.refUpdates) == 0 {
 			if nulIdx := bytes.IndexByte(payload, 0); nulIdx >= 0 {
+				hasNul = true
 				cmdPart = payload[:nulIdx]
 				capsPart := payload[nulIdx+1:]
 				if bytes.IndexByte(capsPart, 0) >= 0 {
 					return receivePackPreamble{}, http.StatusBadRequest, "multiple NUL bytes in ref command"
 				}
 				capsTrimmed := string(bytes.TrimSuffix(capsPart, []byte("\n")))
-				for _, tok := range strings.Fields(capsTrimmed) {
+				if hasControlChar(capsTrimmed) {
+					return receivePackPreamble{}, http.StatusBadRequest, "control character in git capabilities"
+				}
+				// Split capabilities strictly on ASCII space ' ' (never tabs/vertical space).
+				for _, tok := range strings.Split(capsTrimmed, " ") {
 					switch tok {
+					case "":
+						continue
 					case "push-options":
 						out.hasPushOptionsCap = true
 					case "report-status":
@@ -510,7 +550,11 @@ func parseReceivePackPreamble(body io.Reader) (receivePackPreamble, int, string)
 			cmdPart = payload
 		}
 
-		cmdStr := string(bytes.TrimSuffix(cmdPart, []byte("\n")))
+		// Strip trailing \n from cmdPart ONLY when no \x00 separator was present.
+		if !hasNul {
+			cmdPart = bytes.TrimSuffix(cmdPart, []byte("\n"))
+		}
+		cmdStr := string(cmdPart)
 		parts := strings.Split(cmdStr, " ")
 		if len(parts) != 3 {
 			return receivePackPreamble{}, http.StatusBadRequest, "malformed git ref update command"
@@ -527,6 +571,10 @@ func parseReceivePackPreamble(body io.Reader) (receivePackPreamble, int, string)
 		if !isValidGitRefName(refName) {
 			return receivePackPreamble{}, http.StatusBadRequest, "invalid git ref name"
 		}
+		if _, dup := seenRefs[refName]; dup {
+			return receivePackPreamble{}, http.StatusBadRequest, "duplicate git ref update command"
+		}
+		seenRefs[refName] = struct{}{}
 		oldZero := isAllZeroOID(oldOID)
 		newZero := isAllZeroOID(newOID)
 		if oldZero && newZero {
@@ -611,11 +659,11 @@ func (gp *GatewayProxy) handleGitRequest(ctx context.Context, client net.Conn, i
 		return
 	}
 
-	// Strict Expect validation.
-	expectHeader := strings.TrimSpace(inReq.Header.Get("Expect"))
+	// Strict Expect validation across all header occurrences.
+	expectVals := inReq.Header.Values("Expect")
 	hasExpect100 := false
-	if expectHeader != "" {
-		if !strings.EqualFold(expectHeader, "100-continue") {
+	if len(expectVals) > 0 {
+		if len(expectVals) != 1 || !strings.EqualFold(strings.TrimSpace(expectVals[0]), "100-continue") {
 			_ = writeHTTPResponse(client, http.StatusExpectationFailed, "unsupported Expect header")
 			return
 		}
@@ -732,7 +780,7 @@ func (gp *GatewayProxy) handleGitRequest(ctx context.Context, client net.Conn, i
 
 	upCtx, cancelUp := context.WithCancel(ctx)
 	defer cancelUp()
-	untrack := gp.Policy.TrackCancel("git:"+route.host, cancelUp)
+	untrack := gp.Policy.TrackCancelCategory(policyCategoryGitGateway, route.host, cancelUp)
 	defer untrack()
 	if !gp.Policy.IsGitHost(route.host) {
 		_ = writeHTTPResponse(client, http.StatusForbidden, "git host revoked")
@@ -873,10 +921,16 @@ func buildGitUpstreamURL(route gitRoute, upstreamBaseURL string) (*url.URL, erro
 		base = parsed
 	}
 	basePath := strings.TrimRight(base.Path, "/")
+	baseRawPath := strings.TrimRight(base.EscapedPath(), "/")
+	rawPath := baseRawPath + route.upstreamRawPath
+	if route.upstreamRawPath == "" {
+		rawPath = ""
+	}
 	return &url.URL{
 		Scheme:   base.Scheme,
 		Host:     base.Host,
 		Path:     basePath + route.upstreamPath,
+		RawPath:  rawPath,
 		RawQuery: route.rawQuery,
 	}, nil
 }
@@ -976,6 +1030,12 @@ func writeStreamedResponseWithEOFHook(
 					return err
 				}
 				return nil
+			}
+			// On non-EOF upstream error (truncation/reset/ErrByteLimitExceeded), flush already-buffered
+			// pending bytes to the client BEFORE aborting without emitting the closing chunk terminator
+			// (and without calling beforeFinalFlush).
+			if len(pending) > 0 {
+				_ = writePayload(pending)
 			}
 			return rerr
 		}

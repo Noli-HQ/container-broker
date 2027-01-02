@@ -319,6 +319,7 @@ func TestPrivateAllowedPinnedDialerRules(t *testing.T) {
 	stillBlocked := []string{
 		"0.0.0.0",
 		"0.1.2.3",
+		"100.100.100.200", // Alibaba Cloud metadata
 		"127.0.0.1",
 		"127.255.255.1",
 		"169.254.169.254",
@@ -335,6 +336,7 @@ func TestPrivateAllowedPinnedDialerRules(t *testing.T) {
 		"64:ff9b::10.0.0.1",
 		"64:ff9b:1::10.0.0.1",
 		"100::1",
+		"fd00:ec2::254", // AWS IPv6 IMDS
 		"fe80::1",
 		"ff02::1",
 		"10.0.0.99",    // local host interface IP must still be blocked

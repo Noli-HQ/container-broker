@@ -40,23 +40,29 @@ func TestFSClientSingleFlightIdleReapSIGSTOPRecoveryAndSanitization(t *testing.T
 	var spawnCount atomic.Int64
 	var rawClosedCount atomic.Int64
 	var hostileMode atomic.Int32 // 0=normal, 1=wedge(SIGSTOP), 2=bad readdir name, 3=bad read bytes_read
+	var allowKillConfirm atomic.Bool
+	allowKillConfirm.Store(true)
+	var killedPIDsMu sync.Mutex
+	var killedPIDs []int
 	tailCanceledCh := make(chan struct{}, 2)
 
-	makeMockFSServe := func(ctx context.Context, _ *attachedContainer) (string, *yamux.Session, io.Closer, error) {
-		id := fmt.Sprintf("fs-%d", spawnCount.Add(1))
+	makeMockFSServe := func(ctx context.Context, _ *attachedContainer) (string, int, *yamux.Session, io.Closer, error) {
+		n := spawnCount.Add(1)
+		id := fmt.Sprintf("fs-%d", n)
+		pid := int(4000 + n)
 		p1, p2 := net.Pipe()
 		srvSess, err := yamux.Server(p1, containerbridge.YamuxConfig())
 		if err != nil {
 			_ = p1.Close()
 			_ = p2.Close()
-			return "", nil, nil, err
+			return "", 0, nil, nil, err
 		}
 		cliSess, err := yamux.Client(p2, containerbridge.YamuxConfig())
 		if err != nil {
 			_ = srvSess.Close()
 			_ = p1.Close()
 			_ = p2.Close()
-			return "", nil, nil, err
+			return "", 0, nil, nil, err
 		}
 		rawCloser := closerFunc(func() error {
 			rawClosedCount.Add(1)
@@ -136,7 +142,7 @@ func TestFSClientSingleFlightIdleReapSIGSTOPRecoveryAndSanitization(t *testing.T
 				}(st)
 			}
 		}()
-		return id, cliSess, rawCloser, nil
+		return id, pid, cliSess, rawCloser, nil
 	}
 
 	bCtx, bCancel := context.WithCancel(context.Background())
@@ -144,8 +150,14 @@ func TestFSClientSingleFlightIdleReapSIGSTOPRecoveryAndSanitization(t *testing.T
 	broker := &Broker{
 		FSIdleTTL:        80 * time.Millisecond,
 		spawnFSServeHook: makeMockFSServe,
-		preparedCAs:      make(map[string]preparedCAEntry),
-		containers:       make(map[string]*attachedContainer),
+		killFSExecHook: func(_ context.Context, _ *attachedContainer, _ string, pid int) bool {
+			killedPIDsMu.Lock()
+			killedPIDs = append(killedPIDs, pid)
+			killedPIDsMu.Unlock()
+			return allowKillConfirm.Load()
+		},
+		preparedCAs: make(map[string]preparedCAEntry),
+		containers:  make(map[string]*attachedContainer),
 	}
 	ac := &attachedContainer{
 		threadID:    "t-fs",
@@ -304,9 +316,9 @@ func TestFSClientSingleFlightIdleReapSIGSTOPRecoveryAndSanitization(t *testing.T
 		t.Fatalf("expected invalid_bridge_response on oversized bytes_read, got %+v", overResp)
 	}
 
-	// 7. SIGSTOP-equivalent wedged fs-serve invalidates session (closing hijacked rawConn) and respawns cleanly!
+	// 7. SIGSTOP-equivalent wedged fs-serve invalidates session, refuses respawn while old exec is
+	//    still running (fs_cleanup_pending — prevents PidsLimit leak), and respawns cleanly once killed!
 	hostileMode.Store(0)
-	// First establish a healthy session, then freeze it.
 	s1, s2 := net.Pipe()
 	go broker.handleControlConn(bCtx, s2)
 	_ = containerbridge.WriteJSONLine(s1, ControlRequest{Op: "fs_stat", ThreadID: "t-fs", Root: "workspace", Path: "bin.dat"})
@@ -319,8 +331,8 @@ func TestFSClientSingleFlightIdleReapSIGSTOPRecoveryAndSanitization(t *testing.T
 
 	prevClosed := rawClosedCount.Load()
 	hostileMode.Store(1)
-	// Trigger invalidation directly on a stream with short deadline to avoid waiting 5s in unit test.
-	sess, gen, release, err := broker.acquireFSSession(bCtx, ac)
+	allowKillConfirm.Store(false) // Old stopped process does NOT exit on EOF!
+	sess, gen, release, _, err := broker.acquireFSSession(bCtx, ac, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,8 +355,26 @@ func TestFSClientSingleFlightIdleReapSIGSTOPRecoveryAndSanitization(t *testing.T
 		t.Fatal("invalidateFSSession did not close underlying hijacked rawConn")
 	}
 
-	// Next fs_stat respawns a clean fs-serve and succeeds!
+	// While old stopped exec is STILL unresolved, broker MUST refuse respawn (fs_cleanup_pending)!
+	spawnsBeforeRefuse := spawnCount.Load()
 	hostileMode.Store(0)
+	u1, u2 := net.Pipe()
+	go broker.handleControlConn(bCtx, u2)
+	_ = containerbridge.WriteJSONLine(u1, ControlRequest{Op: "fs_stat", ThreadID: "t-fs", Root: "workspace", Path: "bin.dat"})
+	var pendResp containerbridge.FSStatResponse
+	if err := containerbridge.ReadJSONLine(bufio.NewReader(u1), 16*1024, &pendResp); err != nil {
+		t.Fatal(err)
+	}
+	_ = u1.Close()
+	if pendResp.OK || pendResp.ErrorCode != "fs_cleanup_pending" {
+		t.Fatalf("expected fs_cleanup_pending when old stopped fs-serve hasn't exited, got %+v", pendResp)
+	}
+	if spawnCount.Load() != spawnsBeforeRefuse {
+		t.Fatal("broker spawned duplicate fs-serve despite unresolved stopped old exec!")
+	}
+
+	// Once kill confirms old exec exited, next fs_stat respawns cleanly and succeeds!
+	allowKillConfirm.Store(true)
 	n1, n2 := net.Pipe()
 	go broker.handleControlConn(bCtx, n2)
 	_ = containerbridge.WriteJSONLine(n1, ControlRequest{Op: "fs_stat", ThreadID: "t-fs", Root: "workspace", Path: "bin.dat"})
@@ -354,7 +384,200 @@ func TestFSClientSingleFlightIdleReapSIGSTOPRecoveryAndSanitization(t *testing.T
 	}
 	_ = n1.Close()
 	if !recResp.OK || !recResp.Exists {
-		t.Fatalf("expected respawned fs-serve to succeed after SIGSTOP recovery, got %+v", recResp)
+		t.Fatalf("expected respawned fs-serve to succeed after kill confirmed, got %+v", recResp)
+	}
+	killedPIDsMu.Lock()
+	if len(killedPIDs) == 0 || killedPIDs[0] <= 1 {
+		t.Fatalf("expected kill hook invoked with container PID, got %v", killedPIDs)
+	}
+	killedPIDsMu.Unlock()
+}
+
+func TestFSClient33rdConcurrentStreamReturnsLimitWithoutInvalidatingSession(t *testing.T) {
+	// Hold 32 concurrent fs_stat streams open; 33rd MUST get typed stream_limit_exceeded
+	// BEFORE touching yamux, without calling invalidateFSSession or breaking the 32 active streams!
+	releaseAll := make(chan struct{})
+	var spawnCount atomic.Int64
+	var activeOnServer atomic.Int64
+	all32Started := make(chan struct{})
+
+	broker := &Broker{
+		FSIdleTTL: 5 * time.Second,
+		spawnFSServeHook: func(_ context.Context, _ *attachedContainer) (string, int, *yamux.Session, io.Closer, error) {
+			n := spawnCount.Add(1)
+			p1, p2 := net.Pipe()
+			srv, _ := yamux.Server(p1, containerbridge.YamuxConfig())
+			cli, _ := yamux.Client(p2, containerbridge.YamuxConfig())
+			go func() {
+				for {
+					st, err := srv.AcceptStream()
+					if err != nil {
+						return
+					}
+					go func(s *yamux.Stream) {
+						defer s.Close()
+						_, _ = containerbridge.ReadStreamHeader(s)
+						var req containerbridge.FSStatRequest
+						_ = containerbridge.ReadJSONLine(bufio.NewReader(s), 8192, &req)
+						if activeOnServer.Add(1) == containerbridge.MaxFSStreams {
+							close(all32Started)
+						}
+						<-releaseAll
+						_ = containerbridge.WriteJSONLine(s, containerbridge.FSStatResponse{OK: true, Exists: true, Kind: "file"})
+					}(st)
+				}
+			}()
+			return fmt.Sprintf("fs-%d", n), int(5000 + n), cli, closerFunc(func() error {
+				_ = srv.Close()
+				_ = p1.Close()
+				return p2.Close()
+			}), nil
+		},
+		preparedCAs: make(map[string]preparedCAEntry),
+		containers:  make(map[string]*attachedContainer),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ac := &attachedContainer{
+		threadID:    "t-33",
+		containerID: "cid-33",
+		generation:  1,
+		bridgeUID:   65532,
+		harnessUser: "1000:1000",
+		fsRoots:     map[string]string{"workspace": "/workspace"},
+		ctx:         ctx,
+		cancel:      cancel,
+	}
+	broker.containers["t-33"] = ac
+	defer ac.close()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, containerbridge.MaxFSStreams)
+	for range containerbridge.MaxFSStreams {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			go broker.handleControlConn(ctx, c2)
+			_ = containerbridge.WriteJSONLine(c1, ControlRequest{Op: "fs_stat", ThreadID: "t-33", Root: "workspace", Path: "a"})
+			var resp containerbridge.FSStatResponse
+			if err := containerbridge.ReadJSONLine(bufio.NewReader(c1), 8192, &resp); err != nil || !resp.OK {
+				errs <- fmt.Errorf("active stream failed: resp=%+v err=%v", resp, err)
+			}
+		}()
+	}
+
+	select {
+	case <-all32Started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for 32 concurrent fs streams")
+	}
+
+	// 33rd concurrent stream MUST get stream_limit_exceeded without invalidating fsSession!
+	c33a, c33b := net.Pipe()
+	go broker.handleControlConn(ctx, c33b)
+	_ = containerbridge.WriteJSONLine(c33a, ControlRequest{Op: "fs_stat", ThreadID: "t-33", Root: "workspace", Path: "a"})
+	var resp33 containerbridge.FSStatResponse
+	if err := containerbridge.ReadJSONLine(bufio.NewReader(c33a), 8192, &resp33); err != nil {
+		t.Fatal(err)
+	}
+	_ = c33a.Close()
+	if resp33.OK || resp33.ErrorCode != "stream_limit_exceeded" {
+		t.Fatalf("expected 33rd stream to fail with stream_limit_exceeded, got %+v", resp33)
+	}
+
+	// Release all 32 active streams: ALL 32 must succeed on the SAME fs-serve session (spawnCount == 1)!
+	close(releaseAll)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if spawnCount.Load() != 1 {
+		t.Fatalf("33rd stream unexpectedly invalidated fsSession (spawnCount=%d)", spawnCount.Load())
+	}
+}
+
+func TestFSTailSlowControlClientTerminatesOnCancel(t *testing.T) {
+	rootDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(rootDir, "slow.log"), []byte("line1\n"), 0o644)
+	cr, _ := containerbridge.OpenConfinedRoot(rootDir)
+	defer cr.Close()
+	cr.TailPollIntervals = []time.Duration{5 * time.Millisecond}
+
+	broker := &Broker{
+		FSIdleTTL: 5 * time.Second,
+		spawnFSServeHook: func(_ context.Context, _ *attachedContainer) (string, int, *yamux.Session, io.Closer, error) {
+			p1, p2 := net.Pipe()
+			srv, _ := yamux.Server(p1, containerbridge.YamuxConfig())
+			cli, _ := yamux.Client(p2, containerbridge.YamuxConfig())
+			go func() {
+				for {
+					st, err := srv.AcceptStream()
+					if err != nil {
+						return
+					}
+					go func(s *yamux.Stream) {
+						defer s.Close()
+						_, _ = containerbridge.ReadStreamHeader(s)
+						var req containerbridge.FSTailRequest
+						_ = containerbridge.ReadJSONLine(bufio.NewReader(s), 8192, &req)
+						_, _ = cr.TailStream(context.Background(), req, func() error {
+							return containerbridge.WriteJSONLine(s, struct {
+								OK bool `json:"ok"`
+							}{OK: true})
+						}, func(ev containerbridge.FSTailEvent) error {
+							return containerbridge.WriteJSONLine(s, ev)
+						})
+					}(st)
+				}
+			}()
+			return "fs-slow", 5100, cli, closerFunc(func() error {
+				_ = srv.Close()
+				_ = p1.Close()
+				return p2.Close()
+			}), nil
+		},
+		preparedCAs: make(map[string]preparedCAEntry),
+		containers:  make(map[string]*attachedContainer),
+	}
+
+	acCtx, acCancel := context.WithCancel(context.Background())
+	defer acCancel()
+	ac := &attachedContainer{
+		threadID:    "t-tail-slow",
+		containerID: "cid-tail-slow",
+		generation:  1,
+		bridgeUID:   65532,
+		harnessUser: "1000:1000",
+		fsRoots:     map[string]string{"workspace": "/workspace"},
+		ctx:         acCtx,
+		cancel:      acCancel,
+	}
+	broker.containers["t-tail-slow"] = ac
+	defer ac.close()
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		broker.handleControlConn(reqCtx, c2)
+	}()
+	_ = containerbridge.WriteJSONLine(c1, ControlRequest{
+		Op: "fs_tail", ThreadID: "t-tail-slow", Root: "workspace", Path: "slow.log", Follow: true,
+	})
+	// Intentionally DO NOT read anything from c1 (stalled client on unbuffered net.Pipe!).
+	time.Sleep(30 * time.Millisecond)
+	reqCancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleFSTail stayed pinned on stalled/non-reading control client after ctx cancel")
 	}
 }
 
@@ -611,5 +834,13 @@ func TestDualContainerPreviewOriginIsolationSlowDialAndUnbind(t *testing.T) {
 	_ = d1.Close()
 	if failDial.OK || failDial.ErrorCode != "connection_refused" {
 		t.Fatalf("expected dial_local connection_refused before upgrade, got %+v", failDial)
+	}
+
+	// 8. Preview header parser rejects obs-fold and whitespace before ':'.
+	if _, _, err := readFirstHTTPHeadAndHost(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: a.localhost:1\r\n folded: 1\r\n\r\n")), 65536); err == nil {
+		t.Fatal("expected obs-fold rejected in preview head parser")
+	}
+	if _, _, err := readFirstHTTPHeadAndHost(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost : a.localhost:1\r\n\r\n")), 65536); err == nil {
+		t.Fatal("expected whitespace before colon rejected in preview head parser")
 	}
 }

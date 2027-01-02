@@ -57,7 +57,7 @@ func startFakeDockerServer(t *testing.T, onHijack func(execID string, cfg ExecCr
 		t.Fatal(err)
 	}
 	fds := &fakeDockerServer{
-		endpoint:    sock,
+		endpoint:    ln.Addr().String(),
 		execConfigs: make(map[string]ExecCreateConfig),
 		onHijack:    onHijack,
 		closeFn:     func() { _ = ln.Close() },
@@ -230,6 +230,10 @@ func TestStrictNumericHarnessUserAndExecStdioTTYAndAbortOnlyInspect(t *testing.T
 		if err := validateHarnessUser(u, 65532); err == nil {
 			t.Errorf("expected validateHarnessUser(%q, 65532) to reject", u)
 		}
+	}
+	// Reserved UID 65532 MUST be rejected even when bridge_user is overridden to another UID!
+	if err := validateHarnessUser("65532:1000", 65533); err == nil {
+		t.Error("expected reserved UID 65532 rejected even when bridgeUID != 65532")
 	}
 	for _, u := range []string{"1000:1000", "501:20", "655320:1000"} {
 		if err := validateHarnessUser(u, 65532); err != nil {
@@ -942,5 +946,446 @@ func TestScopedTLSWebSocketUpgradeSecurityAndLiveRevocation(t *testing.T) {
 	var one [1]byte
 	if _, err := brOK.Read(one[:]); err == nil {
 		t.Fatal("expected live wss:// connection severed immediately on update_policy revocation")
+	}
+}
+
+func TestScopedTLSEarly401WithPausedClientBodyDoesNotHang(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Return early 413 immediately WITHOUT reading r.Body.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_, _ = io.WriteString(w, `{"error":"too large"}`)
+	}))
+	defer upstream.Close()
+
+	ca, err := containerbridge.NewEphemeralCA("thread-paused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca.CertPEM)
+
+	pol := NewEgressPolicy(nil, []string{"api.openai.com"}, nil)
+	proxy := &EgressProxy{
+		ThreadID:       "thread-paused",
+		Generation:     1,
+		CA:             ca,
+		Policy:         pol,
+		UpstreamClient: upstream.Client(),
+		Authorize: func(_ context.Context, _ ProviderAuthRequest) (ProviderAuthResponse, error) {
+			return ProviderAuthResponse{
+				Allowed:         true,
+				UpstreamBaseURL: upstream.URL,
+			}, nil
+		},
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		proxy.HandleConn(context.Background(), c)
+	}()
+
+	c1, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	_, _ = io.WriteString(c1, "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n")
+	br := bufio.NewReader(c1)
+	if line, err := br.ReadString('\n'); err != nil || !strings.Contains(line, "200") {
+		t.Fatalf("CONNECT failed: %q %v", line, err)
+	}
+	_, _ = br.ReadString('\n')
+	tc := tls.Client(&bufferedConn{Conn: c1, r: br}, &tls.Config{
+		ServerName: "api.openai.com",
+		RootCAs:    pool,
+	})
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+
+	// Declare Content-Length: 1048576 (1 MiB) and send ONLY 10 bytes, then pause forever without finishing!
+	_, _ = io.WriteString(tc, "POST /v1/upload HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 1048576\r\n\r\n0123456789")
+
+	_ = tc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(tc), &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("early 413 response with paused client body failed or hung: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", resp.StatusCode)
+	}
+	if !resp.Close {
+		t.Fatal("expected Connection: close when client paused mid-body")
+	}
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HandleConn did not unwind promptly after early 413 with paused client body")
+	}
+}
+
+func TestEgressPolicyCrossCategoryTransitions(t *testing.T) {
+	pol := NewEgressPolicy([]string{"shared.example.com"}, []string{"gw.example.com"}, []string{"git.example.com"})
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	uConnect := pol.TrackCategory(policyCategoryConnect, "shared.example.com", c2)
+	defer uConnect()
+
+	g1, g2 := net.Pipe()
+	defer g1.Close()
+	defer g2.Close()
+	uGW := pol.TrackCategory(policyCategoryProviderGateway, "gw.example.com", g2)
+	defer uGW()
+
+	gitCtx, cancelGit := context.WithCancel(context.Background())
+	defer cancelGit()
+	uGit := pol.TrackCancelCategory(policyCategoryGitGateway, "git.example.com", cancelGit)
+	defer uGit()
+
+	// 1. Move shared.example.com into gatewayHosts (even while keeping it in allowedHosts):
+	//    stale generic CONNECT tunnel MUST close immediately!
+	// 2. Remove gw.example.com from gatewayHosts while adding it to allowedHosts:
+	//    stale provider_gateway tunnel MUST close immediately!
+	// 3. Remove git.example.com from gitHosts while adding it to allowedHosts:
+	//    stale git_gateway cancel MUST fire immediately!
+	pol.Update(
+		[]string{"shared.example.com", "gw.example.com", "git.example.com"},
+		[]string{"shared.example.com"},
+		nil,
+	)
+
+	var one [1]byte
+	_ = c1.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c1.Read(one[:]); err == nil {
+		t.Fatal("generic CONNECT conn survived transition to gateway-only host")
+	}
+	_ = g1.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := g1.Read(one[:]); err == nil {
+		t.Fatal("provider_gateway conn survived revocation even though host remained in allowedHosts")
+	}
+	if gitCtx.Err() == nil {
+		t.Fatal("git_gateway context survived revocation even though host remained in allowedHosts")
+	}
+}
+
+func TestBulkRecoverySingleFlightConcurrentAttachAndActiveExecSurvived(t *testing.T) {
+	// Fake Docker server that supports control lane, bulk lane (drop + single-flight recovery),
+	// AND an active long-running exec_stdio harness!
+	var bulkAttempts atomic.Int64
+	recoveryGate := make(chan struct{})
+	bulkRecoveryStarted := make(chan struct{}, 1)
+	var activeExecClosed atomic.Bool
+
+	// Track active bulk server sessions so we can deliberately drop the first one.
+	var bulkMu sync.Mutex
+	var bulkSrvSessions []*yamux.Session
+	var ctrlSrvSession *yamux.Session
+
+	fds := startFakeDockerServer(t, func(_ string, cfg ExecCreateConfig, conn net.Conn) {
+		cmdStr := strings.Join(cfg.Cmd, " ")
+		if strings.Contains(cmdStr, " run ") {
+			// Active exec_stdio harness: stays open until broker closes rawExec.
+			br := bufio.NewReader(conn)
+			_, _, _ = containerbridge.ReadExecFrame(br)
+			activeExecClosed.Store(true)
+			return
+		}
+		br := bufio.NewReader(conn)
+		var bh containerbridge.BrokerHello
+		if err := containerbridge.ReadJSONLine(br, containerbridge.MaxHelloLineBytes, &bh); err != nil {
+			return
+		}
+		hello := containerbridge.BridgeHello{
+			ProtocolVersion: containerbridge.BridgeProtocolVersion,
+			BridgeVersion:   "v2",
+			Lane:            bh.Lane,
+			BoundPort:       containerbridge.DefaultMcpPort,
+		}
+		if bh.Lane == containerbridge.LaneBulk {
+			attempt := bulkAttempts.Add(1)
+			if attempt == 2 {
+				select {
+				case bulkRecoveryStarted <- struct{}{}:
+				default:
+				}
+				<-recoveryGate
+			}
+			hello.BoundPort = containerbridge.DefaultEgressPort
+			hello.BoundGatewayPort = containerbridge.DefaultGatewayPort
+		}
+		raw, _ := json.Marshal(hello)
+		_ = writeDockerStdoutFrame(conn, append(raw, '\n'))
+
+		// Speak yamux over Docker stdout framing (server writes stdout frames, reads raw stdin).
+		rwc := &dockerStdoutFrameRWC{r: br, w: conn, c: conn}
+		sess, err := yamux.Server(rwc, containerbridge.YamuxConfig())
+		if err != nil {
+			return
+		}
+		defer sess.Close()
+		bulkMu.Lock()
+		if bh.Lane == containerbridge.LaneControl {
+			ctrlSrvSession = sess
+		} else {
+			bulkSrvSessions = append(bulkSrvSessions, sess)
+		}
+		bulkMu.Unlock()
+		<-sess.CloseChan()
+	})
+
+	broker := NewBroker("test", "", "", fds.endpoint)
+	broker.bulkRecoveryBackoffBase = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer broker.CloseAll()
+
+	// 1. Initial attach succeeds.
+	att := broker.handleAttach(ctx, ControlRequest{
+		Op:          "attach",
+		ThreadID:    "t-rec",
+		ContainerID: "cid-rec",
+		Generation:  1,
+		HarnessUser: "1000:1000",
+	})
+	if !att.OK {
+		t.Fatalf("initial attach failed: %+v", att)
+	}
+
+	// 2. Launch an active running exec_stdio harness.
+	e1, e2 := net.Pipe()
+	defer e1.Close()
+	execDone := make(chan struct{})
+	go func() {
+		defer close(execDone)
+		broker.handleControlConn(ctx, e2)
+	}()
+	_ = containerbridge.WriteJSONLine(e1, ControlRequest{
+		Op:       "exec_stdio",
+		ThreadID: "t-rec",
+		Cmd:      []string{"/bin/sleep", "30"},
+	})
+	var execAck ControlResponse
+	if err := containerbridge.ReadJSONLine(bufio.NewReader(e1), 8192, &execAck); err != nil || !execAck.OK {
+		t.Fatalf("exec_stdio failed to start: %+v err=%v", execAck, err)
+	}
+
+	// 3. Drop the initial bulk session! Background recovery starts and pauses on recoveryGate.
+	bulkMu.Lock()
+	firstBulk := bulkSrvSessions[0]
+	bulkMu.Unlock()
+	_ = firstBulk.Close()
+
+	select {
+	case <-bulkRecoveryStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background bulk recovery did not start")
+	}
+
+	// 4. Issue a CONCURRENT handleAttach WHILE recovery is in progress!
+	//    Must await the single-flight bulkRecoverCh rather than detaching healthy control/exec!
+	reattachDone := make(chan ControlResponse, 1)
+	go func() {
+		reattachDone <- broker.handleAttach(ctx, ControlRequest{
+			Op:          "attach",
+			ThreadID:    "t-rec",
+			ContainerID: "cid-rec",
+			Generation:  1,
+			HarnessUser: "1000:1000",
+		})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(recoveryGate)
+
+	reResp := <-reattachDone
+	if !reResp.OK {
+		t.Fatalf("concurrent attach during bulk recovery failed: %+v", reResp)
+	}
+	if bulkAttempts.Load() != 2 {
+		t.Fatalf("expected single-flight bulk recovery (exact 2 total bulk attempts), got %d", bulkAttempts.Load())
+	}
+	if activeExecClosed.Load() {
+		t.Fatal("active exec_stdio harness was killed during bulk drop + concurrent attach!")
+	}
+	bulkMu.Lock()
+	ctrlStillUp := ctrlSrvSession != nil && !ctrlSrvSession.IsClosed()
+	bulkMu.Unlock()
+	if !ctrlStillUp {
+		t.Fatal("LaneControl session was closed during bulk recovery!")
+	}
+	_ = e1.Close()
+	<-execDone
+}
+
+type dockerStdoutFrameRWC struct {
+	r io.Reader
+	w io.Writer
+	c io.Closer
+}
+
+func (d *dockerStdoutFrameRWC) Read(p []byte) (int, error) { return d.r.Read(p) }
+func (d *dockerStdoutFrameRWC) Write(p []byte) (int, error) {
+	if err := writeDockerStdoutFrame(d.w, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+func (d *dockerStdoutFrameRWC) Close() error { return d.c.Close() }
+
+func TestExecStdioWedgedWriteTeardownDoesNotDeadlock(t *testing.T) {
+	// Simulate a SIGSTOP'd noli-bridge run that stops reading from rawExec (filling the pipe/socket),
+	// then detach the container: handleExecStdio MUST unwind promptly without deadlocking on execWriteMu!
+	bridgeUnblock := make(chan struct{})
+	defer close(bridgeUnblock)
+
+	fds := startFakeDockerServer(t, func(_ string, _ ExecCreateConfig, conn net.Conn) {
+		// Intentionally NEVER read from conn (simulates SIGSTOP'd bridge) until test ends.
+		<-bridgeUnblock
+	})
+
+	broker := NewBroker("test", "", "", fds.endpoint)
+	acCtx, acCancel := context.WithCancel(context.Background())
+	broker.containers["t-wedge"] = &attachedContainer{
+		threadID:    "t-wedge",
+		containerID: "cid-wedge",
+		generation:  1,
+		bridgeUID:   65532,
+		harnessUser: "1000:1000",
+		ctx:         acCtx,
+		cancel:      acCancel,
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	execDone := make(chan struct{})
+	go func() {
+		defer close(execDone)
+		broker.handleControlConn(context.Background(), c2)
+	}()
+
+	_ = containerbridge.WriteJSONLine(c1, ControlRequest{
+		Op:       "exec_stdio",
+		ThreadID: "t-wedge",
+		Cmd:      []string{"/bin/cat"},
+	})
+	var ack ControlResponse
+	if err := containerbridge.ReadJSONLine(bufio.NewReader(c1), 8192, &ack); err != nil || !ack.OK {
+		t.Fatalf("exec_stdio ack failed: %+v err=%v", ack, err)
+	}
+
+	// Send stdin chunks so the writer goroutine hits a wedged write on rawExec.
+	go func() {
+		chunk := bytes.Repeat([]byte("X"), 64*1024)
+		for range 8 {
+			if err := containerbridge.WriteExecFrame(c1, containerbridge.ExecFrameStdin, chunk); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// Detach container -> must interrupt wedged rawExec.Write and exit handleExecStdio promptly!
+	acCancel()
+	select {
+	case <-execDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handleExecStdio deadlocked on execWriteMu when rawExec write was wedged")
+	}
+}
+
+func TestScopedTLSWebSocketRejectsDuplicateAndOversizedUpstreamHeaders(t *testing.T) {
+	var mode atomic.Int32 // 1 = duplicate Sec-WebSocket-Accept, 2 = >64 KiB header
+	wsLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsLn.Close()
+	go func() {
+		for {
+			c, err := wsLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				acc := computeWebSocketAccept(req.Header.Get("Sec-WebSocket-Key"))
+				if mode.Load() == 1 {
+					_, _ = fmt.Fprintf(conn,
+						"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+						acc, acc,
+					)
+				} else {
+					_, _ = fmt.Fprintf(conn,
+						"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nX-Huge: %s\r\n\r\n",
+						acc, strings.Repeat("H", 70*1024),
+					)
+				}
+			}(c)
+		}
+	}()
+
+	ca, _ := containerbridge.NewEphemeralCA("thread-ws-hdr")
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca.CertPEM)
+	pol := NewEgressPolicy(nil, []string{"chatgpt.com"}, nil)
+	proxy := &EgressProxy{
+		ThreadID:   "thread-ws-hdr",
+		Generation: 1,
+		CA:         ca,
+		Policy:     pol,
+		UpstreamDialTLS: func(_ context.Context, _, _, _ string) (net.Conn, error) {
+			return net.Dial("tcp4", wsLn.Addr().String())
+		},
+		Authorize: func(_ context.Context, _ ProviderAuthRequest) (ProviderAuthResponse, error) {
+			return ProviderAuthResponse{Allowed: true, UpstreamBaseURL: "http://" + wsLn.Addr().String()}, nil
+		},
+	}
+
+	validKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	for _, m := range []int32{1, 2} {
+		mode.Store(m)
+		ln, _ := net.Listen("tcp4", "127.0.0.1:0")
+		go func(l net.Listener) {
+			c, err := l.Accept()
+			if err == nil {
+				proxy.HandleConn(context.Background(), c)
+			}
+		}(ln)
+		c1, _ := net.Dial("tcp4", ln.Addr().String())
+		_, _ = io.WriteString(c1, "CONNECT chatgpt.com:443 HTTP/1.1\r\nHost: chatgpt.com:443\r\n\r\n")
+		br := bufio.NewReader(c1)
+		_, _ = br.ReadString('\n')
+		_, _ = br.ReadString('\n')
+		tc := tls.Client(&bufferedConn{Conn: c1, r: br}, &tls.Config{ServerName: "chatgpt.com", RootCAs: pool})
+		if err := tc.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(tc,
+			"GET /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "+validKey+"\r\n\r\n")
+		resp, err := http.ReadResponse(bufio.NewReader(tc), &http.Request{Method: http.MethodGet})
+		_ = tc.Close()
+		_ = c1.Close()
+		_ = ln.Close()
+		if err != nil || resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("mode %d expected 502 Bad Gateway, got resp=%v err=%v", m, resp, err)
+		}
 	}
 }
