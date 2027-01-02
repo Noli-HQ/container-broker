@@ -432,11 +432,6 @@ func validateHarnessUser(spec string, bridgeUID uint64) error {
 	return nil
 }
 
-var allowedFSRootTargets = map[string]struct{}{
-	"/workspace": {},
-	"/noli/home": {},
-}
-
 func normalizeFSRoots(in map[string]string) (map[string]string, error) {
 	if len(in) == 0 {
 		return map[string]string{
@@ -449,7 +444,7 @@ func normalizeFSRoots(in map[string]string) (map[string]string, error) {
 		if !containerbridge.ValidateFSRootName(name) {
 			return nil, fmt.Errorf("invalid fs_roots name %q", name)
 		}
-		if _, ok := allowedFSRootTargets[target]; !ok {
+		if !containerbridge.IsAllowedFSRootTarget(target) {
 			return nil, fmt.Errorf("fs_roots target %q is not allowlisted", target)
 		}
 		out[name] = target

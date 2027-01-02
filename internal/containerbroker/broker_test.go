@@ -6,15 +6,19 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -665,5 +669,280 @@ func TestDetachActivePreservesPreparedCA(t *testing.T) {
 	b.mu.RUnlock()
 	if stillThere {
 		t.Fatal("explicit detach should clear prepared CA")
+	}
+}
+
+func TestAttachFSRootsAllowlistAndBridgeFSServe(t *testing.T) {
+	// 1. Default omitted fs_roots keeps workspace + home.
+	defRoots, err := normalizeFSRoots(nil)
+	if err != nil {
+		t.Fatalf("normalizeFSRoots(nil) failed: %v", err)
+	}
+	if !maps.Equal(defRoots, map[string]string{"workspace": "/workspace", "home": "/noli/home"}) {
+		t.Fatalf("unexpected default fs_roots: %+v", defRoots)
+	}
+
+	// 2. v4 attach with workspace, home, and antigravity roots is accepted and forwarded to fs-serve.
+	v4Roots := map[string]string{
+		"workspace":   "/workspace",
+		"home":        "/noli/home",
+		"antigravity": "/noli/antigravity-home",
+	}
+	gotFSRoots, err := normalizeFSRoots(v4Roots)
+	if err != nil {
+		t.Fatalf("normalizeFSRoots(v4Roots) failed: %v", err)
+	}
+	if !maps.Equal(gotFSRoots, v4Roots) {
+		t.Fatalf("normalized v4 fs_roots mismatch: got %+v want %+v", gotFSRoots, v4Roots)
+	}
+
+	var fsServeCmd []string
+	var fsCmdMu sync.Mutex
+	fds := startFakeDockerServer(t, func(_ string, cfg ExecCreateConfig, conn net.Conn) {
+		if len(cfg.Cmd) >= 2 && cfg.Cmd[1] == "fs-serve" {
+			fsCmdMu.Lock()
+			fsServeCmd = slices.Clone(cfg.Cmd)
+			fsCmdMu.Unlock()
+			br := bufio.NewReader(conn)
+			var bh containerbridge.BrokerHello
+			_ = containerbridge.ReadJSONLine(br, containerbridge.MaxHelloLineBytes, &bh)
+			raw, _ := json.Marshal(containerbridge.BridgeHello{
+				ProtocolVersion: containerbridge.BridgeProtocolVersion,
+				BridgeVersion:   "v2",
+				Lane:            containerbridge.LaneFS,
+				Error:           "stop after cmd capture",
+				ErrorCode:       "open_root_failed",
+			})
+			_ = writeDockerStdoutFrame(conn, append(raw, '\n'))
+			return
+		}
+		br := bufio.NewReader(conn)
+		var bh containerbridge.BrokerHello
+		_ = containerbridge.ReadJSONLine(br, containerbridge.MaxHelloLineBytes, &bh)
+		hello := containerbridge.BridgeHello{
+			ProtocolVersion: containerbridge.BridgeProtocolVersion,
+			BridgeVersion:   "v2",
+			Lane:            bh.Lane,
+			BoundPort:       containerbridge.DefaultMcpPort,
+		}
+		if bh.Lane == containerbridge.LaneBulk {
+			hello.BoundPort = containerbridge.DefaultEgressPort
+			hello.BoundGatewayPort = containerbridge.DefaultGatewayPort
+		}
+		raw, _ := json.Marshal(hello)
+		_ = writeDockerStdoutFrame(conn, append(raw, '\n'))
+		_, _ = io.Copy(io.Discard, br)
+	})
+
+	b := NewBroker("test", "", "", fds.endpoint)
+	defer b.CloseAll()
+
+	attachResp := b.handleAttach(context.Background(), ControlRequest{
+		Op:          "attach",
+		ThreadID:    "t-v4-fs",
+		ContainerID: "cid-v4-fs",
+		Generation:  new(int64(1)),
+		HarnessUser: "1000:1000",
+		FSRoots:     v4Roots,
+	})
+	if !attachResp.OK {
+		t.Fatalf("expected v4 attach with antigravity fs_roots to succeed, got %+v", attachResp)
+	}
+	b.mu.RLock()
+	ac := b.containers["t-v4-fs"]
+	b.mu.RUnlock()
+	if ac == nil || !maps.Equal(ac.fsRoots, v4Roots) {
+		t.Fatalf("attached fsRoots mismatch: got %+v want %+v", ac, v4Roots)
+	}
+
+	// Trigger spawnFSServe to verify exact --root flags sent to noli-bridge fs-serve.
+	_, _, _, _, _ = b.spawnFSServe(context.Background(), ac)
+	wantCmd := []string{
+		"/noli/bin/noli-bridge", "fs-serve",
+		"--root", "antigravity=/noli/antigravity-home",
+		"--root", "home=/noli/home",
+		"--root", "workspace=/workspace",
+	}
+	fsCmdMu.Lock()
+	gotCmd := slices.Clone(fsServeCmd)
+	fsCmdMu.Unlock()
+	if !slices.Equal(gotCmd, wantCmd) {
+		t.Fatalf("fs-serve cmd mismatch: got %v want %v", gotCmd, wantCmd)
+	}
+
+	// 3. Unallowlisted fs_roots targets and invalid root names are rejected with invalid_fs_roots.
+	badRoots := []map[string]string{
+		{"root": "/"},
+		{"etc": "/etc"},
+		{"tmp": "/tmp"},
+		{"antigravity": "/noli/antigravity-home/"},
+		{"antigravity": "/noli/other"},
+		{"workspace": "/workspace/../etc"},
+		{"BAD": "/workspace"},
+	}
+	for _, roots := range badRoots {
+		resp := b.handleAttach(context.Background(), ControlRequest{
+			Op:          "attach",
+			ThreadID:    "t-bad-fs",
+			ContainerID: "cid-bad-fs",
+			Generation:  new(int64(1)),
+			HarnessUser: "1000:1000",
+			FSRoots:     roots,
+		})
+		if resp.OK || resp.ErrorCode != "invalid_fs_roots" {
+			t.Errorf("attach(fs_roots=%v) expected invalid_fs_roots, got %+v", roots, resp)
+		}
+	}
+
+	// 4. Real noli-bridge fs-serve binary rejects arbitrary roots ("/", "/etc") with invalid_root
+	//    and permits "/noli/antigravity-home" past root spec validation.
+	bin := bridgeBinary(t)
+	for _, spec := range []string{"root=/", "etc=/etc", "bad=/tmp"} {
+		cmd := exec.Command(bin, "fs-serve", "--root", spec)
+		cmd.Stdin = bytes.NewReader(nil)
+		out, err := cmd.Output()
+		if err == nil {
+			t.Fatalf("noli-bridge fs-serve --root %s unexpectedly exited 0", spec)
+		}
+		var hello containerbridge.BridgeHello
+		if jerr := json.Unmarshal(bytes.TrimSpace(out), &hello); jerr != nil {
+			t.Fatalf("noli-bridge fs-serve --root %s invalid BridgeHello %q: %v", spec, string(out), jerr)
+		}
+		if hello.ErrorCode != "invalid_root" {
+			t.Fatalf("noli-bridge fs-serve --root %s expected invalid_root, got %+v", spec, hello)
+		}
+	}
+
+	cmdAG := exec.Command(bin, "fs-serve", "--root", "antigravity=/noli/antigravity-home")
+	cmdAG.Stdin = bytes.NewReader(nil)
+	outAG, errAG := cmdAG.Output()
+	if errAG == nil {
+		t.Fatal("expected noli-bridge fs-serve with empty stdin to exit non-zero")
+	}
+	var helloAG containerbridge.BridgeHello
+	if jerr := json.Unmarshal(bytes.TrimSpace(outAG), &helloAG); jerr != nil {
+		t.Fatalf("noli-bridge fs-serve antigravity invalid BridgeHello %q: %v", string(outAG), jerr)
+	}
+	if helloAG.ErrorCode == "invalid_root" {
+		t.Fatalf("noli-bridge fs-serve unexpectedly rejected /noli/antigravity-home as invalid_root: %+v", helloAG)
+	}
+}
+
+func TestAuthorizeViaIngressNon200DenyReason(t *testing.T) {
+	ingress := filepath.Join(shortSocketTempDir(t, "noli-prov-in-*"), "ingress.sock")
+	ln, err := listenOwnerOnlySocket(ingress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	replies := make(chan string, 1)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			br := bufio.NewReader(conn)
+			var pref containerbridge.IngressPreface
+			_ = containerbridge.ReadJSONLine(br, 8192, &pref)
+			if req, rerr := http.ReadRequest(br); rerr == nil {
+				_, _ = io.Copy(io.Discard, req.Body)
+				_ = req.Body.Close()
+			}
+			_, _ = io.WriteString(conn, <-replies)
+			_ = conn.Close()
+		}
+	}()
+
+	reply := func(status int, body string) string {
+		return fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			status, http.StatusText(status), len(body), body)
+	}
+
+	auth := AuthorizeViaIngress(ingress)
+	req := ProviderAuthRequest{
+		ThreadID:    "t-prov",
+		Generation:  2,
+		Confinement: "container",
+		Host:        "api.anthropic.com",
+		Method:      http.MethodPost,
+		Path:        "/v1/messages",
+	}
+
+	// Non-200 JSON replies extract plain deny_reason (not raw JSON) and never allow access.
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantReason string
+	}{
+		{
+			name:       "403 JSON deny_reason",
+			status:     http.StatusForbidden,
+			body:       `{"allowed":false,"deny_status":403,"deny_reason":"provider host not authorized"}`,
+			wantReason: "provider host not authorized",
+		},
+		{
+			name:       "400 JSON deny_reason",
+			status:     http.StatusBadRequest,
+			body:       `{"allowed":false,"deny_status":400,"deny_reason":"missing provider route"}`,
+			wantReason: "missing provider route",
+		},
+		{
+			name:       "502 JSON deny_reason",
+			status:     http.StatusBadGateway,
+			body:       `{"allowed":false,"deny_status":502,"deny_reason":"token refresh failed"}`,
+			wantReason: "token refresh failed",
+		},
+		{
+			name:       "403 contradictory allowed:true still refused",
+			status:     http.StatusForbidden,
+			body:       `{"allowed":true,"deny_status":403,"deny_reason":"stale generation","inject_headers":{"Authorization":"Bearer leaked"}}`,
+			wantReason: "stale generation",
+		},
+		{
+			name:       "502 non-JSON plain text fallback",
+			status:     http.StatusBadGateway,
+			body:       "  ingress temporarily unavailable \n",
+			wantReason: "ingress temporarily unavailable",
+		},
+		{
+			name:       "403 JSON empty deny_reason falls back to trimmed body",
+			status:     http.StatusForbidden,
+			body:       `{"allowed":false,"deny_reason":""}`,
+			wantReason: `{"allowed":false,"deny_reason":""}`,
+		},
+		{
+			name:       "403 empty body",
+			status:     http.StatusForbidden,
+			body:       "",
+			wantReason: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			replies <- reply(tc.status, tc.body)
+			got, err := auth(context.Background(), req)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.Allowed {
+				t.Fatalf("non-200 reply must never allow: %+v", got)
+			}
+			if got.DenyStatus != tc.status || got.DenyReason != tc.wantReason {
+				t.Fatalf("got status=%d reason=%q, want status=%d reason=%q", got.DenyStatus, got.DenyReason, tc.status, tc.wantReason)
+			}
+			if len(got.InjectHeaders) != 0 {
+				t.Fatalf("non-200 reply must not populate InjectHeaders: %+v", got.InjectHeaders)
+			}
+		})
+	}
+
+	// 200 OK still unmarshals normally.
+	replies <- reply(http.StatusOK, `{"allowed":true,"inject_headers":{"Authorization":"Bearer ok"}}`)
+	gotOK, err := auth(context.Background(), req)
+	if err != nil || !gotOK.Allowed || gotOK.InjectHeaders["Authorization"] != "Bearer ok" {
+		t.Fatalf("unexpected 200 response: %+v err=%v", gotOK, err)
 	}
 }

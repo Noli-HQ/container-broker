@@ -129,6 +129,18 @@ type FSTailEvent struct {
 	Ino        uint64 `json:"ino,omitempty"`
 }
 
+var allowedFSRootTargets = map[string]struct{}{
+	"/workspace":             {},
+	"/noli/home":             {},
+	"/noli/antigravity-home": {},
+}
+
+// IsAllowedFSRootTarget reports whether target is an allowlisted container FS root directory.
+func IsAllowedFSRootTarget(target string) bool {
+	_, ok := allowedFSRootTargets[target]
+	return ok
+}
+
 // ValidateFSRootName enforces ^[a-z0-9_-]{1,32}$.
 func ValidateFSRootName(name string) bool {
 	if len(name) == 0 || len(name) > 32 {
@@ -894,6 +906,9 @@ func ParseRootSpec(spec string) (string, string, error) {
 	dir := spec[idx+1:]
 	if !ValidateFSRootName(name) {
 		return "", "", fmt.Errorf("invalid root name %q", name)
+	}
+	if !IsAllowedFSRootTarget(dir) {
+		return "", "", fmt.Errorf("root target %q is not allowlisted", dir)
 	}
 	return name, dir, nil
 }
