@@ -280,7 +280,7 @@ func (r *ConfinedRoot) Stat(relPath string) FSStatResponse {
 func (r *ConfinedRoot) Readdir(req FSReaddirRequest) FSReaddirResponse {
 	clean, err := ValidateRelativePath(req.Path)
 	if err != nil {
-		return FSReaddirResponse{OK: false, ErrorCode: "invalid_path", Error: err.Error()}
+		return FSReaddirResponse{OK: false, ErrorCode: "invalid_path", Error: err.Error(), Entries: []FSDirEntry{}}
 	}
 	maxEntries := req.MaxEntries
 	if maxEntries <= 0 {
@@ -293,17 +293,17 @@ func (r *ConfinedRoot) Readdir(req FSReaddirRequest) FSReaddirResponse {
 	f, err := r.root.OpenFile(clean, os.O_RDONLY|openNonBlockFlag, 0)
 	if err != nil {
 		code, msg := classifyFSError(err)
-		return FSReaddirResponse{OK: false, ErrorCode: code, Error: msg}
+		return FSReaddirResponse{OK: false, ErrorCode: code, Error: msg, Entries: []FSDirEntry{}}
 	}
 	defer f.Close()
 
 	dirInfo, err := f.Stat()
 	if err != nil {
 		code, msg := classifyFSError(err)
-		return FSReaddirResponse{OK: false, ErrorCode: code, Error: msg}
+		return FSReaddirResponse{OK: false, ErrorCode: code, Error: msg, Entries: []FSDirEntry{}}
 	}
 	if !dirInfo.IsDir() {
-		return FSReaddirResponse{OK: false, ErrorCode: "not_a_directory", Error: "path is not a directory"}
+		return FSReaddirResponse{OK: false, ErrorCode: "not_a_directory", Error: "path is not a directory", Entries: []FSDirEntry{}}
 	}
 
 	type rawEntry struct {

@@ -10,6 +10,7 @@ import (
 	"net"
 	"sort"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/Noli-HQ/container-broker/internal/containerbridge"
@@ -86,7 +87,9 @@ func (b *Broker) cleanupFSServeExec(ctx context.Context, ac *attachedContainer, 
 			iCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			info, err := b.Docker.ExecInspect(iCtx, execID)
 			cancel()
-			if err != nil || !info.Running {
+			// Treat ONLY Running==false or Docker HTTP 404 (exec absent) as confirmed exit.
+			// Never treat inspect timeout, transport error, or Docker 5xx as exited.
+			if (err == nil && !info.Running) || isDockerNotFound(err) {
 				return true
 			}
 			if time.Now().After(deadline) {
@@ -96,8 +99,17 @@ func (b *Broker) cleanupFSServeExec(ctx context.Context, ac *attachedContainer, 
 		}
 	}
 
+	fastWait := b.fsCleanupFastWait
+	if fastWait <= 0 {
+		fastWait = 250 * time.Millisecond
+	}
+	killWait := b.fsCleanupKillWait
+	if killWait <= 0 {
+		killWait = 1500 * time.Millisecond
+	}
+
 	// Fast path: normal EOF already terminated fs-serve.
-	if checkExited(250 * time.Millisecond) {
+	if checkExited(fastWait) {
 		return true
 	}
 
@@ -122,7 +134,7 @@ func (b *Broker) cleanupFSServeExec(ctx context.Context, ac *attachedContainer, 
 		kCancel()
 	}
 
-	return checkExited(1500 * time.Millisecond)
+	return checkExited(killWait)
 }
 
 // acquireFSSession lazily spawns at most one noli-bridge fs-serve exec per attachedContainer
@@ -236,21 +248,47 @@ func (b *Broker) acquireFSSession(ctx context.Context, ac *attachedContainer, is
 		}
 
 		execID, pid, sess, rawConn, err := b.spawnFSServe(spawnCtx, ac)
-
-		ac.fsMu.Lock()
-		ac.fsStarting = nil
-		close(starting)
 		if err != nil {
+			// Retain any created startup execID in fsPendingKillExecID under the active fsStarting gate
+			// if it has not confirmed exit (e.g. stalled before BridgeHello), refusing respawn until exit.
+			if execID != "" {
+				exited := b.cleanupFSServeExec(context.Background(), ac, execID, pid)
+				ac.fsMu.Lock()
+				if !exited {
+					ac.fsPendingKillExecID = execID
+					ac.fsPendingKillPID = pid
+				}
+				ac.fsStarting = nil
+				close(starting)
+				ac.fsMu.Unlock()
+				if !exited {
+					return nil, 0, nil, "fs_cleanup_pending", fmt.Errorf("fs-serve startup failed and exec %s still running: %w", execID, err)
+				}
+				return nil, 0, nil, "fs_unavailable", err
+			}
+			ac.fsMu.Lock()
+			ac.fsStarting = nil
+			close(starting)
 			ac.fsMu.Unlock()
 			return nil, 0, nil, "fs_unavailable", err
 		}
+
+		ac.fsMu.Lock()
 		if ac.ctx != nil && ac.ctx.Err() != nil {
 			ac.fsMu.Unlock()
 			_ = sess.Close()
 			if rawConn != nil {
 				_ = rawConn.Close()
 			}
-			_ = b.cleanupFSServeExec(context.Background(), ac, execID, pid)
+			exited := b.cleanupFSServeExec(context.Background(), ac, execID, pid)
+			ac.fsMu.Lock()
+			if !exited {
+				ac.fsPendingKillExecID = execID
+				ac.fsPendingKillPID = pid
+			}
+			ac.fsStarting = nil
+			close(starting)
+			ac.fsMu.Unlock()
 			return nil, 0, nil, "not_attached", errors.New("container detached during fs-serve startup")
 		}
 		ac.fsSession = sess
@@ -262,6 +300,8 @@ func (b *Broker) acquireFSSession(ctx context.Context, ac *attachedContainer, is
 		if isFollowTail {
 			ac.fsTailActive = 1
 		}
+		ac.fsStarting = nil
+		close(starting)
 		ac.fsMu.Unlock()
 		return sess, nextGen, func() { b.releaseFSSession(ac, nextGen, isFollowTail) }, "", nil
 	}
@@ -295,6 +335,11 @@ func (b *Broker) reapFSIfIdle(ac *attachedContainer, gen uint64) {
 		ac.fsMu.Unlock()
 		return
 	}
+	if ac.fsStarting != nil {
+		// Another startup/cleanup owns the single-flight gate.
+		ac.fsMu.Unlock()
+		return
+	}
 	sess := ac.fsSession
 	rawConn := ac.fsRawConn
 	execID := ac.fsExecID
@@ -307,18 +352,26 @@ func (b *Broker) reapFSIfIdle(ac *attachedContainer, gen uint64) {
 	ac.fsGen++
 	ac.fsPendingKillExecID = execID
 	ac.fsPendingKillPID = pid
+	var cleanupGate chan struct{}
+	if execID != "" {
+		cleanupGate = make(chan struct{})
+		ac.fsStarting = cleanupGate
+	}
 	ac.fsMu.Unlock()
 
 	_ = sess.Close()
 	if rawConn != nil {
 		_ = rawConn.Close()
 	}
-	if b.cleanupFSServeExec(context.Background(), ac, execID, pid) {
+	if cleanupGate != nil {
+		exited := b.cleanupFSServeExec(context.Background(), ac, execID, pid)
 		ac.fsMu.Lock()
-		if ac.fsPendingKillExecID == execID {
+		if exited && ac.fsPendingKillExecID == execID {
 			ac.fsPendingKillExecID = ""
 			ac.fsPendingKillPID = 0
 		}
+		ac.fsStarting = nil
+		close(cleanupGate)
 		ac.fsMu.Unlock()
 	}
 }
@@ -421,35 +474,30 @@ func (b *Broker) spawnFSServe(ctx context.Context, ac *attachedContainer) (strin
 		BrokerVersion:   b.Version,
 	}); err != nil {
 		_ = demux.Close()
-		b.waitExecExit(execID)
 		return execID, 0, nil, nil, fmt.Errorf("send fs-serve broker hello: %w", err)
 	}
 	helloBR := bufio.NewReaderSize(demux, 8*1024)
 	var hello containerbridge.BridgeHello
 	if err := containerbridge.ReadJSONLine(helloBR, containerbridge.MaxHelloLineBytes, &hello); err != nil {
 		_ = demux.Close()
-		b.waitExecExit(execID)
 		return execID, 0, nil, nil, fmt.Errorf("read fs-serve bridge hello: %w", err)
 	}
 	_ = rawConn.SetDeadline(time.Time{})
 
 	if hello.Error != "" {
 		_ = demux.Close()
-		b.waitExecExit(execID)
-		return execID, 0, nil, nil, fmt.Errorf("fs-serve error (%s): %s", hello.ErrorCode, hello.Error)
+		return execID, hello.PID, nil, nil, fmt.Errorf("fs-serve error (%s): %s", hello.ErrorCode, hello.Error)
 	}
 	if hello.ProtocolVersion != containerbridge.BridgeProtocolVersion {
 		_ = demux.Close()
-		b.waitExecExit(execID)
-		return execID, 0, nil, nil, fmt.Errorf("fs-serve protocol version %d != required %d", hello.ProtocolVersion, containerbridge.BridgeProtocolVersion)
+		return execID, hello.PID, nil, nil, fmt.Errorf("fs-serve protocol version %d != required %d", hello.ProtocolVersion, containerbridge.BridgeProtocolVersion)
 	}
 
 	rwc := &bufferedRWC{r: helloBR, w: demux, c: demux}
 	sess, err := yamux.Client(rwc, containerbridge.YamuxConfig())
 	if err != nil {
 		_ = demux.Close()
-		b.waitExecExit(execID)
-		return execID, 0, nil, nil, fmt.Errorf("start fs-serve yamux: %w", err)
+		return execID, hello.PID, nil, nil, fmt.Errorf("start fs-serve yamux: %w", err)
 	}
 	return execID, hello.PID, sess, rawConn, nil
 }
@@ -608,11 +656,13 @@ func (b *Broker) handleFSReaddir(ctx context.Context, conn net.Conn, req Control
 		return
 	}
 
+	// Normalize Entries to a non-nil empty slice BEFORE checking resp.OK so error responses never emit "entries":null.
+	if resp.Entries == nil {
+		resp.Entries = []containerbridge.FSDirEntry{}
+	}
+
 	// Host-side untrusted-output sanitization: validate every returned entry name and count.
 	if resp.OK {
-		if resp.Entries == nil {
-			resp.Entries = []containerbridge.FSDirEntry{}
-		}
 		if len(resp.Entries) > maxEntries {
 			b.invalidateFSSession(ac, gen)
 			_ = containerbridge.WriteJSONLine(conn, containerbridge.FSReaddirResponse{
@@ -758,11 +808,11 @@ func validateTailEvent(ev containerbridge.FSTailEvent, maxChunkBytes int) error 
 func (b *Broker) handleFSTail(ctx context.Context, conn net.Conn, req ControlRequest) {
 	ac, code, err := b.lookupFSContainer(req.ThreadID, req.Root)
 	if err != nil {
-		_ = writeControlJSONBounded(conn, containerbridge.FSTailEvent{OK: false, ErrorCode: code, Error: err.Error()})
+		_ = writeControlJSONBounded(ctx, nil, conn, containerbridge.FSTailEvent{OK: false, ErrorCode: code, Error: err.Error()})
 		return
 	}
 	if _, err := containerbridge.ValidateRelativePath(req.Path); err != nil {
-		_ = writeControlJSONBounded(conn, containerbridge.FSTailEvent{OK: false, ErrorCode: "invalid_path", Error: err.Error()})
+		_ = writeControlJSONBounded(ctx, nil, conn, containerbridge.FSTailEvent{OK: false, ErrorCode: "invalid_path", Error: err.Error()})
 		return
 	}
 
@@ -779,7 +829,7 @@ func (b *Broker) handleFSTail(ctx context.Context, conn net.Conn, req ControlReq
 
 	st, gen, release, code, err := b.openFSStream(ctx, ac, containerbridge.StreamKindFSTail, fsTailReadyTimeout, req.Follow)
 	if err != nil {
-		_ = writeControlJSONBounded(conn, containerbridge.FSTailEvent{OK: false, ErrorCode: code, Error: err.Error()})
+		_ = writeControlJSONBounded(ctx, nil, conn, containerbridge.FSTailEvent{OK: false, ErrorCode: code, Error: err.Error()})
 		return
 	}
 	defer release()
@@ -797,7 +847,7 @@ func (b *Broker) handleFSTail(ctx context.Context, conn net.Conn, req ControlReq
 	}); err != nil {
 		_ = st.SetReadDeadline(time.Now())
 		b.invalidateFSSession(ac, gen)
-		_ = writeControlJSONBounded(conn, containerbridge.FSTailEvent{OK: false, ErrorCode: "fs_timeout", Error: err.Error()})
+		_ = writeControlJSONBounded(ctx, nil, conn, containerbridge.FSTailEvent{OK: false, ErrorCode: "fs_timeout", Error: err.Error()})
 		return
 	}
 
@@ -811,15 +861,15 @@ func (b *Broker) handleFSTail(ctx context.Context, conn net.Conn, req ControlReq
 			if isTimeoutErr(err) {
 				errCode = "fs_timeout"
 			}
-			_ = writeControlJSONBounded(conn, containerbridge.FSTailEvent{OK: false, ErrorCode: errCode, Error: err.Error()})
+			_ = writeControlJSONBounded(ctx, nil, conn, containerbridge.FSTailEvent{OK: false, ErrorCode: errCode, Error: err.Error()})
 			return
 		}
 		if err := validateTailEvent(ev, maxChunk); err != nil {
 			b.invalidateFSSession(ac, gen)
-			_ = writeControlJSONBounded(conn, containerbridge.FSTailEvent{OK: false, ErrorCode: "invalid_bridge_response", Error: err.Error()})
+			_ = writeControlJSONBounded(ctx, nil, conn, containerbridge.FSTailEvent{OK: false, ErrorCode: "invalid_bridge_response", Error: err.Error()})
 			return
 		}
-		_ = writeControlJSONBounded(conn, ev)
+		_ = writeControlJSONBounded(ctx, nil, conn, ev)
 		return
 	}
 
@@ -832,11 +882,11 @@ func (b *Broker) handleFSTail(ctx context.Context, conn net.Conn, req ControlReq
 		if isTimeoutErr(err) {
 			errCode = "fs_timeout"
 		}
-		_ = writeControlJSONBounded(conn, containerbridge.FSTailEvent{OK: false, ErrorCode: errCode, Error: err.Error()})
+		_ = writeControlJSONBounded(ctx, nil, conn, containerbridge.FSTailEvent{OK: false, ErrorCode: errCode, Error: err.Error()})
 		return
 	}
 	if !ack.OK {
-		_ = writeControlJSONBounded(conn, ack)
+		_ = writeControlJSONBounded(ctx, nil, conn, ack)
 		return
 	}
 	_ = st.SetDeadline(time.Time{})
@@ -845,7 +895,9 @@ func (b *Broker) handleFSTail(ctx context.Context, conn net.Conn, req ControlReq
 	// deadlines on BOTH st (yamux Read) AND conn (stalled/non-reading control client Write).
 	maxDur := containerbridge.ClampFSTailDuration(req.MaxDurationMs)
 	streamDone := make(chan struct{})
+	var canceled atomic.Bool
 	interruptBoth := func() {
+		canceled.Store(true)
 		_ = st.SetReadDeadline(time.Now())
 		_ = st.Close()
 		_ = conn.SetWriteDeadline(time.Now())
@@ -886,7 +938,7 @@ func (b *Broker) handleFSTail(ctx context.Context, conn net.Conn, req ControlReq
 		<-watchDone
 	}()
 
-	if err := writeControlJSONBounded(conn, struct {
+	if err := writeControlJSONBounded(ctx, &canceled, conn, struct {
 		OK bool `json:"ok"`
 	}{OK: true}); err != nil {
 		interruptBoth()
@@ -902,7 +954,7 @@ func (b *Broker) handleFSTail(ctx context.Context, conn net.Conn, req ControlReq
 			b.invalidateFSSession(ac, gen)
 			return
 		}
-		if err := writeControlJSONBounded(conn, ev); err != nil {
+		if err := writeControlJSONBounded(ctx, &canceled, conn, ev); err != nil {
 			interruptBoth()
 			return
 		}

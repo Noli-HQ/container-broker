@@ -21,15 +21,17 @@ import (
 )
 
 const (
-	defaultBridgeUser                 = "65532:1000"
-	reservedBridgeUID          uint64 = 65532
-	defaultFSIdleTTL                  = 60 * time.Second
-	streamHeaderTimeout               = 5 * time.Second
-	heartbeatInterval                 = 15 * time.Second
-	heartbeatPingLimit                = 10 * time.Second
-	maxControlRequestLineBytes        = 512 * 1024
-	defaultBulkBackoffBase            = 100 * time.Millisecond
-	maxBulkBackoff                    = 5 * time.Second
+	defaultBridgeUser                   = "65532:1000"
+	reservedBridgeUID            uint64 = 65532
+	defaultFSIdleTTL                    = 60 * time.Second
+	streamHeaderTimeout                 = 5 * time.Second
+	heartbeatInterval                   = 15 * time.Second
+	heartbeatPingLimit                  = 10 * time.Second
+	maxControlRequestLineBytes          = 512 * 1024
+	maxBrokerExecStdinQueueBytes        = 16 * 1024 * 1024
+	defaultExecFrameWriteTimeout        = 15 * time.Second
+	defaultBulkBackoffBase              = 100 * time.Millisecond
+	maxBulkBackoff                      = 5 * time.Second
 )
 
 // ControlRequest is the single JSON line sent by Node or `noli-container-broker exec-stdio`
@@ -157,6 +159,7 @@ type attachedContainer struct {
 	bulkExecID        string
 	bulkSession       *yamux.Session
 	bulkCancel        context.CancelFunc
+	bulkRetiringCh    chan struct{}
 	bulkRecoverCh     chan struct{}
 	bulkRecoverErr    error
 	bulkRecoverCode   string
@@ -266,6 +269,9 @@ type Broker struct {
 	spawnFSServeHook        func(ctx context.Context, ac *attachedContainer) (string, int, *yamux.Session, io.Closer, error)
 	killFSExecHook          func(ctx context.Context, ac *attachedContainer, execID string, pid int) bool
 	bulkRecoveryBackoffBase time.Duration
+	execFrameWriteTimeout   time.Duration
+	fsCleanupFastWait       time.Duration
+	fsCleanupKillWait       time.Duration
 
 	mu          sync.RWMutex
 	preparedCAs map[string]preparedCAEntry    // key: threadID (latest generation only)
@@ -556,7 +562,7 @@ func (b *Broker) handleAttach(parentCtx context.Context, req ControlRequest) Con
 				}
 				errCode, recErr := b.recoverBulkLaneSync(parentCtx, existing)
 				if recErr != nil {
-					if errCode == "port_squat" || errCode == "version_mismatch" {
+					if errCode == "port_squat" || errCode == "version_mismatch" || errCode == "port_mismatch" {
 						b.detachActive(req.ThreadID)
 						tainted, reason := taintFromBridgeErrorCode(errCode)
 						return ControlResponse{
@@ -807,46 +813,66 @@ func (b *Broker) bulkBackoffDuration(streak int) time.Duration {
 
 // recoverBulkLaneSync performs single-flight recovery of LaneBulk so concurrent handleAttach calls
 // await the in-flight recovery instead of detaching healthy control/MCP/active execs.
+// Serializes against retiring bulk-session cleanup (bulkRetiringCh) so stale cleanup never closes
+// newly published preview bindings or policy connections.
 func (b *Broker) recoverBulkLaneSync(parentCtx context.Context, ac *attachedContainer) (string, error) {
 	if ac.ctx == nil || ac.ctx.Err() != nil || b.Docker == nil {
 		return "", errors.New("container closed or docker unavailable")
 	}
 
-	ac.bulkMu.Lock()
-	if ac.bulkSession != nil && !ac.bulkSession.IsClosed() {
-		ac.bulkMu.Unlock()
-		return "", nil
-	}
-	if ac.bulkRecoverCh != nil {
-		waitCh := ac.bulkRecoverCh
-		ac.bulkMu.Unlock()
-		select {
-		case <-waitCh:
-		case <-parentCtx.Done():
-			return "", parentCtx.Err()
-		case <-ac.ctx.Done():
-			return "", ac.ctx.Err()
-		}
+	var oldExecID string
+	var streak int
+	var recoverCh chan struct{}
+	for {
 		ac.bulkMu.Lock()
+		if ac.bulkRetiringCh != nil {
+			retireCh := ac.bulkRetiringCh
+			ac.bulkMu.Unlock()
+			select {
+			case <-retireCh:
+				continue
+			case <-parentCtx.Done():
+				return "", parentCtx.Err()
+			case <-ac.ctx.Done():
+				return "", ac.ctx.Err()
+			}
+		}
 		if ac.bulkSession != nil && !ac.bulkSession.IsClosed() {
 			ac.bulkMu.Unlock()
 			return "", nil
 		}
-		code, err := ac.bulkRecoverCode, ac.bulkRecoverErr
-		ac.bulkMu.Unlock()
-		if err == nil {
-			err = errors.New("bulk lane recovery did not produce a live session")
+		if ac.bulkRecoverCh != nil {
+			waitCh := ac.bulkRecoverCh
+			ac.bulkMu.Unlock()
+			select {
+			case <-waitCh:
+			case <-parentCtx.Done():
+				return "", parentCtx.Err()
+			case <-ac.ctx.Done():
+				return "", ac.ctx.Err()
+			}
+			ac.bulkMu.Lock()
+			if ac.bulkSession != nil && !ac.bulkSession.IsClosed() {
+				ac.bulkMu.Unlock()
+				return "", nil
+			}
+			code, err := ac.bulkRecoverCode, ac.bulkRecoverErr
+			ac.bulkMu.Unlock()
+			if err == nil {
+				err = errors.New("bulk lane recovery did not produce a live session")
+			}
+			return code, err
 		}
-		return code, err
-	}
 
-	oldExecID := ac.bulkExecID
-	streak := ac.bulkFailStreak
-	recoverCh := make(chan struct{})
-	ac.bulkRecoverCh = recoverCh
-	ac.bulkRecoverErr = nil
-	ac.bulkRecoverCode = ""
-	ac.bulkMu.Unlock()
+		oldExecID = ac.bulkExecID
+		streak = ac.bulkFailStreak
+		recoverCh = make(chan struct{})
+		ac.bulkRecoverCh = recoverCh
+		ac.bulkRecoverErr = nil
+		ac.bulkRecoverCode = ""
+		ac.bulkMu.Unlock()
+		break
+	}
 
 	finishErr := func(code string, err error) (string, error) {
 		ac.bulkMu.Lock()
@@ -895,26 +921,47 @@ func (b *Broker) recoverBulkLaneSync(parentCtx context.Context, ac *attachedCont
 	}
 
 	bulkCtx, bulkCancel := context.WithCancel(ac.ctx)
-	ac.bulkMu.Lock()
-	if ac.ctx.Err() != nil {
-		ac.bulkRecoverErr = ac.ctx.Err()
+	var prevBulkCancel context.CancelFunc
+	for {
+		ac.bulkMu.Lock()
+		if ac.bulkRetiringCh != nil {
+			retireCh := ac.bulkRetiringCh
+			ac.bulkMu.Unlock()
+			select {
+			case <-retireCh:
+				continue
+			case <-ac.ctx.Done():
+				bulkCancel()
+				_ = newSess.Close()
+				b.waitExecExit(newExecID)
+				return finishErr("", ac.ctx.Err())
+			}
+		}
+		if ac.ctx.Err() != nil {
+			ac.bulkRecoverErr = ac.ctx.Err()
+			ac.bulkRecoverCh = nil
+			close(recoverCh)
+			ac.bulkMu.Unlock()
+			bulkCancel()
+			_ = newSess.Close()
+			b.waitExecExit(newExecID)
+			return "", ac.ctx.Err()
+		}
+		prevBulkCancel = ac.bulkCancel
+		ac.bulkExecID = newExecID
+		ac.bulkSession = newSess
+		ac.bulkCancel = bulkCancel
+		ac.bulkLastRecovered = time.Now()
+		ac.bulkRecoverErr = nil
+		ac.bulkRecoverCode = ""
 		ac.bulkRecoverCh = nil
 		close(recoverCh)
 		ac.bulkMu.Unlock()
-		bulkCancel()
-		_ = newSess.Close()
-		b.waitExecExit(newExecID)
-		return "", ac.ctx.Err()
+		break
 	}
-	ac.bulkExecID = newExecID
-	ac.bulkSession = newSess
-	ac.bulkCancel = bulkCancel
-	ac.bulkLastRecovered = time.Now()
-	ac.bulkRecoverErr = nil
-	ac.bulkRecoverCode = ""
-	ac.bulkRecoverCh = nil
-	close(recoverCh)
-	ac.bulkMu.Unlock()
+	if prevBulkCancel != nil {
+		prevBulkCancel()
+	}
 
 	go b.serveLane(bulkCtx, ac, newSess, containerbridge.LaneBulk)
 	return "", nil
@@ -935,10 +982,11 @@ func (b *Broker) serveLane(laneCtx context.Context, ac *attachedContainer, sess 
 
 		// Amendment #4 (True Bulk-Lane Failure Isolation):
 		// Dropping LaneBulk MUST NOT call ac.close(), remove the attachment, or kill LaneControl/MCP/active execs!
-		// Check ac.bulkSession == sess under ac.bulkMu FIRST so a stale exiting session never tears down
-		// a newly recovered bulk session's preview listeners or active connections.
+		// Check ac.bulkSession == sess under ac.bulkMu FIRST and serialize retiring cleanup via
+		// ac.bulkRetiringCh so stale teardown can never close a newly recovered session's bindings/conns.
 		_ = sess.Close()
 		var prevCancel context.CancelFunc
+		var retireCh chan struct{}
 		isCurrent := false
 		shouldRecover := false
 		ac.bulkMu.Lock()
@@ -947,6 +995,8 @@ func (b *Broker) serveLane(laneCtx context.Context, ac *attachedContainer, sess 
 			ac.bulkSession = nil
 			prevCancel = ac.bulkCancel
 			ac.bulkCancel = nil
+			retireCh = make(chan struct{})
+			ac.bulkRetiringCh = retireCh
 			if !ac.bulkLastRecovered.IsZero() && time.Since(ac.bulkLastRecovered) > 30*time.Second {
 				ac.bulkFailStreak = 0
 			} else {
@@ -966,6 +1016,12 @@ func (b *Broker) serveLane(laneCtx context.Context, ac *attachedContainer, sess 
 			if ac.policy != nil {
 				ac.policy.CloseAll()
 			}
+			ac.bulkMu.Lock()
+			if ac.bulkRetiringCh == retireCh {
+				ac.bulkRetiringCh = nil
+			}
+			close(retireCh)
+			ac.bulkMu.Unlock()
 		}
 		if shouldRecover {
 			go func() {
@@ -1133,7 +1189,7 @@ func (b *Broker) waitExecExit(execID string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		info, err := b.Docker.ExecInspect(ctx, execID)
 		cancel()
-		if err != nil || !info.Running {
+		if (err == nil && !info.Running) || isDockerNotFound(err) {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -1296,14 +1352,68 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		})
 	}
 	defer stopExec()
-	abortCh := make(chan struct{})
-	toExecCh := make(chan execOutboundFrame, 64)
 
-	// Single-owner teardown for detach or client disconnect before exit.
+	// 16 MiB byte-bounded non-blocking outbound queue (matching noli-bridge) so client disconnect
+	// and ExecFrameSignal are always observed promptly even when noli-bridge run is SIGSTOP'd and
+	// >64 frames are buffered.
+	var (
+		queueMu     sync.Mutex
+		queueCond   = sync.NewCond(&queueMu)
+		queueFrames []execOutboundFrame
+		queueBytes  int
+		queueClosed bool
+	)
+	closeQueue := func() {
+		queueMu.Lock()
+		if !queueClosed {
+			queueClosed = true
+			queueFrames = nil
+			queueBytes = 0
+			queueCond.Broadcast()
+		}
+		queueMu.Unlock()
+	}
+	defer closeQueue()
+
+	enqueueFrame := func(kind byte, payload []byte) (enqueued bool, overflowed bool) {
+		queueMu.Lock()
+		defer queueMu.Unlock()
+		if queueClosed {
+			return false, false
+		}
+		frameCost := len(payload) + 5
+		if queueBytes+frameCost > maxBrokerExecStdinQueueBytes {
+			queueClosed = true
+			queueFrames = nil
+			queueBytes = 0
+			queueCond.Broadcast()
+			return false, true
+		}
+		f := execOutboundFrame{kind: kind, payload: payload}
+		if kind == containerbridge.ExecFrameSignal && len(queueFrames) > 0 {
+			// Prioritize signals ahead of backpressured stdin frames while keeping FIFO stdin order.
+			queueFrames = append(queueFrames, execOutboundFrame{})
+			copy(queueFrames[1:], queueFrames[:len(queueFrames)-1])
+			queueFrames[0] = f
+		} else {
+			queueFrames = append(queueFrames, f)
+		}
+		queueBytes += frameCost
+		queueCond.Signal()
+		return true, false
+	}
+
+	writeTimeout := b.execFrameWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultExecFrameWriteTimeout
+	}
+
+	// Single-owner teardown for detach, client disconnect, or queue overflow before exit.
 	// Interrupts any blocked Docker write FIRST via SetWriteDeadline(time.Now()) BEFORE acquiring
 	// execWriteMu so a SIGSTOP'd noli-bridge run can never deadlock detach or teardown.
 	var terminateOnce sync.Once
 	var aborted atomic.Bool
+	var gotExit atomic.Bool
 	terminateSig := "TERM"
 	if req.TTY {
 		terminateSig = "HUP"
@@ -1311,7 +1421,7 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 	terminateExec := func(closeClient bool) {
 		terminateOnce.Do(func() {
 			aborted.Store(true)
-			close(abortCh)
+			closeQueue()
 			_ = rawExec.SetWriteDeadline(time.Now())
 			if closeClient {
 				_ = conn.Close()
@@ -1333,29 +1443,44 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 		}
 	}()
 
-	// Dedicated Docker writer goroutine decoupled from client stdin reads.
+	// Dedicated Docker writer goroutine decoupled from client stdin reads with bounded write deadlines.
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
 		for {
-			select {
-			case <-execDone:
+			queueMu.Lock()
+			for len(queueFrames) == 0 && !queueClosed {
+				queueCond.Wait()
+			}
+			if len(queueFrames) == 0 && queueClosed {
+				queueMu.Unlock()
 				return
-			case <-abortCh:
-				return
-			case f := <-toExecCh:
-				execWriteMu.Lock()
-				err := containerbridge.WriteExecFrame(rawExec, f.kind, f.payload)
+			}
+			f := queueFrames[0]
+			queueFrames[0] = execOutboundFrame{}
+			queueFrames = queueFrames[1:]
+			queueBytes -= len(f.payload) + 5
+			queueMu.Unlock()
+
+			execWriteMu.Lock()
+			if aborted.Load() {
 				execWriteMu.Unlock()
-				if err != nil {
-					return
+				return
+			}
+			_ = rawExec.SetWriteDeadline(time.Now().Add(writeTimeout))
+			err := containerbridge.WriteExecFrame(rawExec, f.kind, f.payload)
+			_ = rawExec.SetWriteDeadline(time.Time{})
+			execWriteMu.Unlock()
+			if err != nil {
+				if !gotExit.Load() {
+					terminateExec(false)
 				}
+				return
 			}
 		}
 	}()
 
-	var gotExit atomic.Bool
-	// Relay stdin / EOF / signal / resize frames from host client without ever blocking on Docker writes.
+	// Relay stdin / EOF / signal / resize frames from host client non-blockingly into the 16 MiB queue.
 	go func() {
 		for {
 			kind, payload, err := containerbridge.ReadExecFrame(br)
@@ -1367,21 +1492,22 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 			}
 			switch kind {
 			case containerbridge.ExecFrameStdin, containerbridge.ExecFrameEOF, containerbridge.ExecFrameSignal:
-				select {
-				case toExecCh <- execOutboundFrame{kind: kind, payload: payload}:
-				case <-execDone:
-					return
-				case <-abortCh:
+				ok, overflowed := enqueueFrame(kind, payload)
+				if !ok {
+					if overflowed {
+						_ = writeToStub(containerbridge.ExecFrameStderr, []byte("noli-container-broker: exec stdin queue exceeded 16 MiB; aborting exec\n"))
+						terminateExec(false)
+					}
 					return
 				}
 			case containerbridge.ExecFrameResize:
 				if req.TTY {
 					if _, _, perr := containerbridge.ParseExecResizePayload(payload); perr == nil {
-						select {
-						case toExecCh <- execOutboundFrame{kind: kind, payload: payload}:
-						case <-execDone:
-							return
-						case <-abortCh:
+						ok, overflowed := enqueueFrame(kind, payload)
+						if !ok {
+							if overflowed {
+								terminateExec(false)
+							}
 							return
 						}
 					}
@@ -1423,6 +1549,7 @@ func (b *Broker) handleExecStdio(ctx context.Context, conn net.Conn, br *bufio.R
 
 	// Unblock writer goroutine cleanly before returning.
 	stopExec()
+	closeQueue()
 	_ = rawExec.SetWriteDeadline(time.Now())
 	_ = rawExec.Close()
 	<-writerDone

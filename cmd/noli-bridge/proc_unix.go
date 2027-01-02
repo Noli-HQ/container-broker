@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
@@ -111,15 +112,8 @@ func runKillFS(args []string) int {
 		}
 		return 1
 	}
-	parts := bytes.Split(cmdline, []byte{0})
-	isFSServe := false
-	for _, p := range parts {
-		if string(p) == "fs-serve" {
-			isFSServe = true
-			break
-		}
-	}
-	if !isFSServe {
+	parts := bytes.Split(bytes.TrimRight(cmdline, "\x00"), []byte{0})
+	if len(parts) < 2 || filepath.Base(string(parts[0])) != "noli-bridge" || string(parts[1]) != "fs-serve" {
 		return 1
 	}
 	if err := syscall.Kill(*pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {

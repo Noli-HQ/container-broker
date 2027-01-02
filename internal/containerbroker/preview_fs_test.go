@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -842,5 +843,133 @@ func TestDualContainerPreviewOriginIsolationSlowDialAndUnbind(t *testing.T) {
 	}
 	if _, _, err := readFirstHTTPHeadAndHost(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost : a.localhost:1\r\n\r\n")), 65536); err == nil {
 		t.Fatal("expected whitespace before colon rejected in preview head parser")
+	}
+}
+
+func TestFSServeStalledBeforeHelloRetainsPendingKillExecID(t *testing.T) {
+	// Spawn fails AFTER creating execID (simulating fs-serve stalling before BridgeHello).
+	// Because cleanupFSServeExec reports the stalled exec is still running, acquireFSSession
+	// MUST retain execID in fsPendingKillExecID and refuse respawn with fs_cleanup_pending
+	// until exit is confirmed!
+	var spawnCalls atomic.Int32
+	var execExited atomic.Bool
+
+	broker := NewBroker("test", "", "", "")
+	broker.spawnFSServeHook = func(_ context.Context, _ *attachedContainer) (string, int, *yamux.Session, io.Closer, error) {
+		n := spawnCalls.Add(1)
+		if n == 1 {
+			return "exec-stalled-prehello", 0, nil, nil, errors.New("read fs-serve bridge hello: i/o timeout")
+		}
+		// Second spawn succeeds once exec-stalled-prehello has exited.
+		c1, c2 := net.Pipe()
+		srvSess, err := yamux.Server(c1, containerbridge.YamuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cliSess, err := yamux.Client(c2, containerbridge.YamuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cliSess.Close()
+			_ = srvSess.Close()
+		})
+		return "exec-healthy-2", 4242, cliSess, c2, nil
+	}
+	broker.killFSExecHook = func(_ context.Context, _ *attachedContainer, execID string, _ int) bool {
+		if execID == "exec-stalled-prehello" {
+			return execExited.Load()
+		}
+		return true
+	}
+
+	acCtx, acCancel := context.WithCancel(context.Background())
+	defer acCancel()
+	ac := &attachedContainer{
+		threadID:    "t-prehello",
+		containerID: "cid-prehello",
+		generation:  1,
+		bridgeUID:   65532,
+		harnessUser: "1000:1000",
+		fsRoots:     map[string]string{"workspace": "/workspace"},
+		ctx:         acCtx,
+		cancel:      acCancel,
+	}
+
+	// 1. First acquire fails before hello while exec is still running -> fs_cleanup_pending and retained!
+	_, _, _, code1, err1 := broker.acquireFSSession(context.Background(), ac, false)
+	if err1 == nil || code1 != "fs_cleanup_pending" {
+		t.Fatalf("expected fs_cleanup_pending on pre-hello stall, got code=%q err=%v", code1, err1)
+	}
+	ac.fsMu.Lock()
+	retained := ac.fsPendingKillExecID
+	ac.fsMu.Unlock()
+	if retained != "exec-stalled-prehello" {
+		t.Fatalf("expected fsPendingKillExecID=%q retained, got %q", "exec-stalled-prehello", retained)
+	}
+
+	// 2. Subsequent request while stalled exec is still running MUST refuse respawn (no 2nd spawn)!
+	_, _, _, code2, err2 := broker.acquireFSSession(context.Background(), ac, false)
+	if err2 == nil || code2 != "fs_cleanup_pending" {
+		t.Fatalf("expected fs_cleanup_pending on second attempt, got code=%q err=%v", code2, err2)
+	}
+	if spawnCalls.Load() != 1 {
+		t.Fatalf("broker respawned fs-serve while pre-hello stalled exec was still pending! spawns=%d", spawnCalls.Load())
+	}
+
+	// 3. Once the old exec exits, respawn succeeds cleanly and clears fsPendingKillExecID.
+	execExited.Store(true)
+	sess, _, release, code3, err3 := broker.acquireFSSession(context.Background(), ac, false)
+	if err3 != nil || sess == nil {
+		t.Fatalf("expected respawn to succeed after pre-hello exec exited, got code=%q err=%v", code3, err3)
+	}
+	release()
+	if spawnCalls.Load() != 2 {
+		t.Fatalf("expected 2 total spawns, got %d", spawnCalls.Load())
+	}
+}
+
+func TestFSServeInspect500DoesNotTreatAsExitedBut404Does(t *testing.T) {
+	// Exercise the real cleanupFSServeExec + DockerClient.ExecInspect path:
+	// - Docker HTTP 500 MUST NOT be treated as exited (returns false, refusing respawn).
+	// - Docker HTTP 404 (exec absent) MUST be treated as confirmed exit (returns true).
+	var inspectMode atomic.Int32 // 500 -> 500 Internal Server Error, 404 -> 404 Not Found, 200 -> Running:false
+	inspectMode.Store(500)
+
+	fds := startFakeDockerServer(t, nil)
+	fds.onInspect = func(execID string) (int, string) {
+		switch inspectMode.Load() {
+		case 500:
+			return http.StatusInternalServerError, `{"message":"daemon transient error"}`
+		case 404:
+			return http.StatusNotFound, `{"message":"no such exec"}`
+		default:
+			return http.StatusOK, `{"ID":"` + execID + `","Running":false,"ExitCode":0,"Pid":0}`
+		}
+	}
+
+	broker := NewBroker("test", "", "", fds.endpoint)
+	broker.fsCleanupFastWait = 60 * time.Millisecond
+	broker.fsCleanupKillWait = 60 * time.Millisecond
+
+	ac := &attachedContainer{
+		threadID:    "t-inspect",
+		containerID: "cid-inspect",
+		harnessUser: "1000:1000",
+		bridgeUID:   65532,
+	}
+
+	// HTTP 500 must NOT confirm exit!
+	if broker.cleanupFSServeExec(context.Background(), ac, "exec-500", 0) {
+		t.Fatal("cleanupFSServeExec treated Docker HTTP 500 as confirmed exit!")
+	}
+	if fds.inspectCount.Load() == 0 {
+		t.Fatal("expected ExecInspect calls during HTTP 500 test")
+	}
+
+	// HTTP 404 (exec absent) confirms exit immediately!
+	inspectMode.Store(404)
+	if !broker.cleanupFSServeExec(context.Background(), ac, "exec-404", 0) {
+		t.Fatal("cleanupFSServeExec failed to treat Docker HTTP 404 as confirmed exit")
 	}
 }

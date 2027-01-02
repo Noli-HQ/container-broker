@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Noli-HQ/container-broker/internal/containerbridge"
@@ -227,10 +228,24 @@ func (t *blockedHostTracker) Close() {
 	t.mu.Unlock()
 }
 
-func writeControlJSONBounded(conn net.Conn, v any) error {
+func writeControlJSONBounded(ctx context.Context, canceled *atomic.Bool, conn net.Conn, v any) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if canceled != nil && canceled.Load() {
+		return context.Canceled
+	}
 	_ = conn.SetWriteDeadline(time.Now().Add(controlStreamWriteTimeout))
+	// Re-check after setting the deadline so a concurrent cancel that already ran
+	// SetWriteDeadline(time.Now()) cannot have its immediate deadline overwritten.
+	if (ctx != nil && ctx.Err() != nil) || (canceled != nil && canceled.Load()) {
+		_ = conn.SetWriteDeadline(time.Now())
+		return context.Canceled
+	}
 	err := containerbridge.WriteJSONLine(conn, v)
-	_ = conn.SetWriteDeadline(time.Time{})
+	if (ctx == nil || ctx.Err() == nil) && (canceled == nil || !canceled.Load()) {
+		_ = conn.SetWriteDeadline(time.Time{})
+	}
 	return err
 }
 
@@ -239,7 +254,7 @@ func (b *Broker) handleBlockedWatch(ctx context.Context, conn net.Conn, req Cont
 	ac := b.containers[req.ThreadID]
 	b.mu.RUnlock()
 	if ac == nil {
-		_ = writeControlJSONBounded(conn, ControlResponse{
+		_ = writeControlJSONBounded(ctx, nil, conn, ControlResponse{
 			OK:        false,
 			ErrorCode: "not_attached",
 			Error:     "container not attached",
@@ -247,7 +262,7 @@ func (b *Broker) handleBlockedWatch(ctx context.Context, conn net.Conn, req Cont
 		return
 	}
 	if req.Generation != ac.generation {
-		_ = writeControlJSONBounded(conn, ControlResponse{
+		_ = writeControlJSONBounded(ctx, nil, conn, ControlResponse{
 			OK:        false,
 			ErrorCode: "generation_mismatch",
 			Error:     fmt.Sprintf("generation mismatch: requested %d, active %d", req.Generation, ac.generation),
@@ -257,7 +272,7 @@ func (b *Broker) handleBlockedWatch(ctx context.Context, conn net.Conn, req Cont
 
 	tracker := ac.blocked
 	if tracker == nil {
-		_ = writeControlJSONBounded(conn, BlockedWatchFrame{
+		_ = writeControlJSONBounded(ctx, nil, conn, BlockedWatchFrame{
 			OK:         true,
 			Type:       "snapshot",
 			Generation: ac.generation,
@@ -269,7 +284,7 @@ func (b *Broker) handleBlockedWatch(ctx context.Context, conn net.Conn, req Cont
 
 	if !req.Follow {
 		entries, overflow := tracker.Snapshot()
-		_ = writeControlJSONBounded(conn, BlockedWatchFrame{
+		_ = writeControlJSONBounded(ctx, nil, conn, BlockedWatchFrame{
 			OK:         true,
 			Type:       "snapshot",
 			Generation: ac.generation,
@@ -283,12 +298,19 @@ func (b *Broker) handleBlockedWatch(ctx context.Context, conn net.Conn, req Cont
 	dirtyCh, unsub := tracker.Subscribe()
 	defer unsub()
 
+	var canceled atomic.Bool
+	interruptWrite := func() {
+		canceled.Store(true)
+		_ = conn.SetWriteDeadline(time.Now())
+	}
+
 	clientClosed := make(chan struct{})
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
 		var one [1]byte
 		_, _ = conn.Read(one[:])
+		canceled.Store(true)
 		close(clientClosed)
 	}()
 	defer func() {
@@ -308,13 +330,13 @@ func (b *Broker) handleBlockedWatch(ctx context.Context, conn net.Conn, req Cont
 		defer close(cancelWatchDone)
 		select {
 		case <-ctx.Done():
-			_ = conn.SetWriteDeadline(time.Now())
+			interruptWrite()
 		case <-acDone:
-			_ = conn.SetWriteDeadline(time.Now())
+			interruptWrite()
 		case <-tracker.Done():
-			_ = conn.SetWriteDeadline(time.Now())
+			interruptWrite()
 		case <-clientClosed:
-			_ = conn.SetWriteDeadline(time.Now())
+			interruptWrite()
 		case <-loopDone:
 		}
 	}()
@@ -324,7 +346,7 @@ func (b *Broker) handleBlockedWatch(ctx context.Context, conn net.Conn, req Cont
 	}()
 
 	entries, overflow := tracker.Snapshot()
-	if err := writeControlJSONBounded(conn, BlockedWatchFrame{
+	if err := writeControlJSONBounded(ctx, &canceled, conn, BlockedWatchFrame{
 		OK:         true,
 		Type:       "snapshot",
 		Generation: ac.generation,
@@ -375,7 +397,7 @@ func (b *Broker) handleBlockedWatch(ctx context.Context, conn net.Conn, req Cont
 				return
 			}
 			updEntries, updOverflow := tracker.Snapshot()
-			if err := writeControlJSONBounded(conn, BlockedWatchFrame{
+			if err := writeControlJSONBounded(ctx, &canceled, conn, BlockedWatchFrame{
 				Type:       "update",
 				Generation: ac.generation,
 				Entries:    updEntries,

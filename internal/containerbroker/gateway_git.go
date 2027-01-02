@@ -788,16 +788,31 @@ func (gp *GatewayProxy) handleGitRequest(ctx context.Context, client net.Conn, i
 	}
 
 	var upBody io.Reader
+	var db *detachableBody
 	if inReq.Method == http.MethodPost {
+		if inReq.Body != nil && inReq.Body != http.NoBody {
+			db = newDetachableBody(inReq.Body, client, clientBodyIdleReadTimeout)
+			defer db.Detach()
+		}
 		if route.endpoint == "git-receive-pack" {
 			if int64(len(preamble.raw)) > maxReqBytes {
 				_ = writeHTTPResponse(client, http.StatusRequestEntityTooLarge, "git request exceeds size limit")
 				return
 			}
 			rem := maxReqBytes - int64(len(preamble.raw))
-			upBody = io.MultiReader(bytes.NewReader(preamble.raw), newErrCapReader(inReq.Body, rem))
-		} else {
-			upBody = newErrCapReader(inReq.Body, maxReqBytes)
+			if db != nil {
+				upBody = &closeBodyWrapper{
+					Reader: io.MultiReader(bytes.NewReader(preamble.raw), newErrCapReader(db, rem)),
+					Closer: db,
+				}
+			} else {
+				upBody = bytes.NewReader(preamble.raw)
+			}
+		} else if db != nil {
+			upBody = &closeBodyWrapper{
+				Reader: newErrCapReader(db, maxReqBytes),
+				Closer: db,
+			}
 		}
 	}
 
@@ -842,7 +857,9 @@ func (gp *GatewayProxy) handleGitRequest(ctx context.Context, client net.Conn, i
 	}
 
 	upClient := gp.clientForUpstream(authResp.AllowPrivateUpstream)
+	upReq, clearTrace := attachCloseNotifyTrace(upReq, db)
 	resp, err := upClient.Do(upReq)
+	clearTrace()
 	if err != nil {
 		if errors.Is(err, ErrByteLimitExceeded) {
 			_ = writeHTTPResponse(client, http.StatusRequestEntityTooLarge, "git request body exceeded limit")

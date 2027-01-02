@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
@@ -24,13 +25,14 @@ import (
 
 const (
 	// Cap untrusted container HTTP request headers so one container cannot OOM the shared broker.
-	maxProxyHeaderBytes    = 64 * 1024
-	maxKeepAliveDrainBytes = 64 * 1024
-	maxIngressAuthReqBytes = 64 * 1024
-	proxyHeaderTimeout     = 15 * time.Second
-	tlsHandshakeTimeout    = 10 * time.Second
-	wsHandshakeTimeout     = 15 * time.Second
-	wsGUID                 = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxProxyHeaderBytes       = 64 * 1024
+	maxKeepAliveDrainBytes    = 64 * 1024
+	maxIngressAuthReqBytes    = 64 * 1024
+	proxyHeaderTimeout        = 15 * time.Second
+	clientBodyIdleReadTimeout = 60 * time.Second
+	tlsHandshakeTimeout       = 10 * time.Second
+	wsHandshakeTimeout        = 15 * time.Second
+	wsGUID                    = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 )
 
 var (
@@ -270,23 +272,156 @@ type EgressProxy struct {
 	defaultClient *http.Client
 }
 
-func (ep *EgressProxy) upstreamClient() *http.Client {
-	if ep.UpstreamClient != nil {
-		return ep.UpstreamClient
+// closeNotifyConn wraps an upstream net.Conn so that when Go's net/http readLoop closes the
+// upstream connection on TCP RST/EOF without a response (before persistConn.mapRoundTripError
+// blocks waiting on <-pc.writeLoopDone), we immediately invoke onClose (interrupting db.Read).
+type closeNotifyConn struct {
+	net.Conn
+	mu      sync.Mutex
+	closed  bool
+	onClose func()
+}
+
+func (c *closeNotifyConn) SetOnClose(fn func()) (alreadyClosed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return true
 	}
+	c.onClose = fn
+	return false
+}
+
+func (c *closeNotifyConn) ClearOnClose() {
+	c.mu.Lock()
+	c.onClose = nil
+	c.mu.Unlock()
+}
+
+func (c *closeNotifyConn) Close() error {
+	c.mu.Lock()
+	wasClosed := c.closed
+	c.closed = true
+	fn := c.onClose
+	c.onClose = nil
+	c.mu.Unlock()
+	err := c.Conn.Close()
+	if !wasClosed && fn != nil {
+		fn()
+	}
+	return err
+}
+
+func wrapTransportWithCloseNotify(base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	tr, ok := base.(*http.Transport)
+	if !ok || tr == nil {
+		return base
+	}
+	cloned := tr.Clone()
+	origDial := cloned.DialContext
+	if origDial == nil {
+		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		origDial = d.DialContext
+	}
+	cloned.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := origDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if _, already := c.(*closeNotifyConn); already {
+			return c, nil
+		}
+		return &closeNotifyConn{Conn: c}, nil
+	}
+	if origDialTLS := cloned.DialTLSContext; origDialTLS != nil {
+		cloned.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := origDialTLS(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if _, already := c.(*closeNotifyConn); already {
+				return c, nil
+			}
+			return &closeNotifyConn{Conn: c}, nil
+		}
+	}
+	return cloned
+}
+
+// attachCloseNotifyTrace links the active upstream connection's Close() to db.Close() during
+// upClient.Do so an upstream TCP RST without a response immediately unblocks Go's HTTP/1 writeLoop.
+// Caller MUST invoke the returned cleanup func right after upClient.Do returns.
+func attachCloseNotifyTrace(req *http.Request, db *detachableBody) (*http.Request, func()) {
+	if db == nil {
+		return req, func() {}
+	}
+	var (
+		mu       sync.Mutex
+		tracked  *closeNotifyConn
+		detached bool
+	)
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			var cnc *closeNotifyConn
+			switch c := info.Conn.(type) {
+			case *closeNotifyConn:
+				cnc = c
+			case interface{ NetConn() net.Conn }:
+				cnc, _ = c.NetConn().(*closeNotifyConn)
+			}
+			if cnc == nil {
+				return
+			}
+			mu.Lock()
+			if detached {
+				mu.Unlock()
+				return
+			}
+			tracked = cnc
+			mu.Unlock()
+			if cnc.SetOnClose(func() {
+				_ = db.Close()
+			}) {
+				_ = db.Close()
+			}
+		},
+	}
+	cleanup := func() {
+		mu.Lock()
+		detached = true
+		cnc := tracked
+		tracked = nil
+		mu.Unlock()
+		if cnc != nil {
+			cnc.ClearOnClose()
+		}
+	}
+	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), cleanup
+}
+
+func (ep *EgressProxy) upstreamClient() *http.Client {
 	ep.clientOnce.Do(func() {
+		if ep.UpstreamClient != nil {
+			cloned := *ep.UpstreamClient
+			cloned.Transport = wrapTransportWithCloseNotify(cloned.Transport)
+			ep.defaultClient = &cloned
+			return
+		}
 		dialer := ep.Dialer
 		if dialer == nil {
 			dialer = containerbridge.NewPinnedDialer(15*time.Second, nil)
 		}
-		tr := &http.Transport{
+		tr := wrapTransportWithCloseNotify(&http.Transport{
 			DialContext:           dialer.DialContext,
 			ForceAttemptHTTP2:     false,
 			MaxIdleConns:          32,
 			IdleConnTimeout:       60 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ResponseHeaderTimeout: 0, // streaming SSE responses may wait on long prompts
-		}
+		})
 		ep.defaultClient = &http.Client{
 			Transport: tr,
 			// Never follow redirects automatically: prevents redirect-based auth leakage or SSRF.
@@ -960,22 +1095,33 @@ func readBoundedResponse(_ net.Conn, br *bufio.Reader, lr *resettableLimitReader
 }
 
 // detachableBody lets http.Transport read from inReq.Body without calling inReq.Body.Close()
-// directly and WITHOUT holding any mutex across blocking Read() calls. On early upstream
-// response (e.g. 401/413 while the client paused mid-body), Detach() interrupts any blocked
-// Transport read via an immediate conn read deadline so forwardGatewayRequest never hangs.
+// directly and WITHOUT holding any mutex across blocking Read() calls.
+//   - Applies a rolling idle read deadline on every client body Read so stalled uploads cannot
+//     pin goroutines indefinitely across plain HTTP, provider gateway, and Git gateway.
+//   - Close() (invoked by http.Transport on dial failure or upstream TCP reset without response)
+//     immediately interrupts any active client Read via conn.SetReadDeadline(time.Now()) so
+//     Go's HTTP/1 writeLoop unblocks right away.
+//   - WaitQuick() lets forwardGatewayRequest check whether the body already finished without
+//     prematurely interrupting writeLoop (which would cause Transport to pc.close() and truncate
+//     a large early 401/413 response body); Detach() runs AFTER resp.Body is fully streamed.
 type detachableBody struct {
-	r    io.Reader
-	conn net.Conn
+	r               io.Reader
+	conn            net.Conn
+	idleReadTimeout time.Duration
 
-	mu       sync.Mutex
-	detached bool
-	inRead   bool
-	readDone chan struct{}
-	sawEOF   bool
+	mu          sync.Mutex
+	detached    bool
+	interrupted bool
+	inRead      bool
+	readDone    chan struct{}
+	sawEOF      bool
 }
 
-func newDetachableBody(r io.Reader, conn net.Conn) *detachableBody {
-	return &detachableBody{r: r, conn: conn}
+func newDetachableBody(r io.Reader, conn net.Conn, idleReadTimeout time.Duration) *detachableBody {
+	if idleReadTimeout <= 0 {
+		idleReadTimeout = clientBodyIdleReadTimeout
+	}
+	return &detachableBody{r: r, conn: conn, idleReadTimeout: idleReadTimeout}
 }
 
 func (d *detachableBody) Read(p []byte) (int, error) {
@@ -987,6 +1133,9 @@ func (d *detachableBody) Read(p []byte) (int, error) {
 	d.inRead = true
 	doneCh := make(chan struct{})
 	d.readDone = doneCh
+	if d.conn != nil && d.idleReadTimeout > 0 {
+		_ = d.conn.SetReadDeadline(time.Now().Add(d.idleReadTimeout))
+	}
 	d.mu.Unlock()
 
 	n, err := d.r.Read(p)
@@ -994,6 +1143,9 @@ func (d *detachableBody) Read(p []byte) (int, error) {
 	d.mu.Lock()
 	if errors.Is(err, io.EOF) {
 		d.sawEOF = true
+		if d.conn != nil && !d.interrupted {
+			_ = d.conn.SetReadDeadline(time.Time{})
+		}
 	}
 	d.inRead = false
 	d.readDone = nil
@@ -1010,43 +1162,81 @@ func (d *detachableBody) Read(p []byte) (int, error) {
 func (d *detachableBody) Close() error {
 	d.mu.Lock()
 	d.detached = true
+	if d.inRead && !d.sawEOF {
+		d.interrupted = true
+		if d.conn != nil {
+			_ = d.conn.SetReadDeadline(time.Now())
+		}
+	}
 	d.mu.Unlock()
 	return nil
 }
 
-// Detach stops future Transport reads and interrupts any blocked in-flight read cleanly.
-// Returns interrupted=true if a blocked read had to be interrupted via deadline (caller must close conn).
-func (d *detachableBody) Detach() (sawEOF bool, interrupted bool) {
+// WaitQuick checks whether any active Read finishes within grace WITHOUT interrupting writeLoop
+// (preserving the upstream connection while streaming a large early 401/413 response body).
+// If no Read is still blocked after grace, it detaches cleanly so keep-alive draining can proceed.
+func (d *detachableBody) WaitQuick(grace time.Duration) (stillReading bool, interrupted bool) {
 	d.mu.Lock()
-	d.detached = true
 	doneCh := d.readDone
+	if doneCh == nil {
+		d.detached = true
+		interrupted = d.interrupted
+		if d.conn != nil && !interrupted {
+			_ = d.conn.SetReadDeadline(time.Time{})
+		}
+		d.mu.Unlock()
+		return false, interrupted
+	}
 	d.mu.Unlock()
 
-	if doneCh != nil {
-		// Allow an already-buffered in-memory read to finish briefly before forcing a deadline interrupt.
-		timer := time.NewTimer(50 * time.Millisecond)
+	if grace > 0 {
+		timer := time.NewTimer(grace)
 		select {
 		case <-doneCh:
 			timer.Stop()
 		case <-timer.C:
-			interrupted = true
-			if d.conn != nil {
-				_ = d.conn.SetReadDeadline(time.Now())
-			}
-			<-doneCh
+			return true, false
 		}
+	} else {
+		return true, false
 	}
 
 	d.mu.Lock()
-	sawEOF = d.sawEOF
-	d.mu.Unlock()
-	if interrupted && !sawEOF {
-		return false, true
+	if d.inRead {
+		d.mu.Unlock()
+		return true, false
 	}
-	if interrupted && d.conn != nil {
+	d.detached = true
+	interrupted = d.interrupted
+	if d.conn != nil && !interrupted {
 		_ = d.conn.SetReadDeadline(time.Time{})
 	}
-	return sawEOF, false
+	d.mu.Unlock()
+	return false, interrupted
+}
+
+// Detach stops future Transport reads, interrupts any blocked in-flight Read immediately via
+// conn.SetReadDeadline(time.Now()), and waits for the Read goroutine to exit.
+func (d *detachableBody) Detach() {
+	d.mu.Lock()
+	d.detached = true
+	doneCh := d.readDone
+	if d.inRead && !d.sawEOF {
+		d.interrupted = true
+		if d.conn != nil {
+			_ = d.conn.SetReadDeadline(time.Now())
+		}
+	}
+	d.mu.Unlock()
+
+	if doneCh != nil {
+		<-doneCh
+	}
+}
+
+type closeBodyWrapper struct {
+	io.Reader
+	io.Closer
 }
 
 func (ep *EgressProxy) forwardGatewayRequest(
@@ -1105,7 +1295,8 @@ func (ep *EgressProxy) forwardGatewayRequest(
 	var upBody io.Reader = http.NoBody
 	var db *detachableBody
 	if inReq.Body != nil && inReq.Body != http.NoBody {
-		db = newDetachableBody(inReq.Body, out)
+		db = newDetachableBody(inReq.Body, out, clientBodyIdleReadTimeout)
+		defer db.Detach()
 		upBody = db
 	}
 
@@ -1130,20 +1321,30 @@ func (ep *EgressProxy) forwardGatewayRequest(
 		upReq.Header.Set(k, v)
 	}
 
+	upReq, clearTrace := attachCloseNotifyTrace(upReq, db)
 	resp, err := upClient.Do(upReq)
-	var bodyInterrupted bool
-	if db != nil {
-		_, bodyInterrupted = db.Detach()
-	}
+	clearTrace()
 	if err != nil {
 		return true, writeHTTPResponse(out, http.StatusBadGateway, "upstream request failed")
 	}
 	defer resp.Body.Close()
 
-	// Ensure any unread client request body (e.g. upstream early 401 or chunked trailing CRLF/trailers)
-	// is cleanly drained BEFORE deciding whether the keep-alive TLS connection can be reused.
-	// If the client was paused mid-body (bodyInterrupted), skip draining and close immediately.
-	canReuse := !inReq.Close && !bodyInterrupted && finishBody()
+	// Check non-destructively whether the client request body already finished (or finishes briefly).
+	// If the client paused mid-body while upstream returned an early 401/413, do NOT interrupt
+	// writeLoop yet (which would cause Transport to close the upstream socket and truncate large
+	// error bodies): stream the full response with Connection: close first, then defer db.Detach()
+	// unblocks writeLoop after resp.Body.Close().
+	canReuse := !inReq.Close
+	if db != nil {
+		stillReading, interrupted := db.WaitQuick(50 * time.Millisecond)
+		if stillReading || interrupted {
+			canReuse = false
+		} else if canReuse {
+			canReuse = finishBody()
+		}
+	} else if canReuse {
+		canReuse = finishBody()
+	}
 
 	// Stream response headers and body directly back over TLS (supports SSE chunked streaming).
 	if err := writeStreamedResponse(out, inReq.Method, resp, !canReuse); err != nil {
@@ -1210,7 +1411,16 @@ func (ep *EgressProxy) handlePlainHTTP(ctx context.Context, client net.Conn, req
 		writeProxyError(client, http.StatusBadRequest, urlErr.Error())
 		return
 	}
-	upReq, err := http.NewRequestWithContext(reqCtx, req.Method, targetURL, req.Body)
+	var upBody io.Reader = http.NoBody
+	var db *detachableBody
+	if req.Body != nil && req.Body != http.NoBody {
+		// Wrap req.Body in detachableBody so dial failures and upstream resets NEVER trigger
+		// Go stdlib's unbounded (*http.body).Close() drain, and stalled uploads hit a rolling idle deadline.
+		db = newDetachableBody(req.Body, client, clientBodyIdleReadTimeout)
+		defer db.Detach()
+		upBody = db
+	}
+	upReq, err := http.NewRequestWithContext(reqCtx, req.Method, targetURL, upBody)
 	if err != nil {
 		writeProxyError(client, http.StatusBadRequest, "invalid HTTP request")
 		return
@@ -1219,7 +1429,9 @@ func (ep *EgressProxy) handlePlainHTTP(ctx context.Context, client net.Conn, req
 	copyHeaders(upReq.Header, req.Header)
 	upReq.Header.Del("Proxy-Connection")
 	upReq.Header.Del("Proxy-Authorization")
+	upReq, clearTrace := attachCloseNotifyTrace(upReq, db)
 	resp, err := ep.upstreamClient().Do(upReq)
+	clearTrace()
 	if err != nil {
 		writeProxyError(client, http.StatusBadGateway, "upstream request failed")
 		return

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -125,6 +126,21 @@ func (c *DockerClient) ExecStartHijack(ctx context.Context, execID string) (net.
 	return conn, br, nil
 }
 
+type dockerStatusError struct {
+	op         string
+	statusCode int
+	body       string
+}
+
+func (e *dockerStatusError) Error() string {
+	return fmt.Sprintf("docker %s status %d: %s", e.op, e.statusCode, e.body)
+}
+
+func isDockerNotFound(err error) bool {
+	var se *dockerStatusError
+	return errors.As(err, &se) && se.statusCode == http.StatusNotFound
+}
+
 func (c *DockerClient) ExecInspect(ctx context.Context, execID string) (ExecInspectResult, error) {
 	req, err := http.NewRequestWithContext(
 		ctx,
@@ -142,7 +158,11 @@ func (c *DockerClient) ExecInspect(ctx context.Context, execID string) (ExecInsp
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode != http.StatusOK {
-		return ExecInspectResult{}, fmt.Errorf("docker exec inspect status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return ExecInspectResult{}, &dockerStatusError{
+			op:         "exec inspect",
+			statusCode: resp.StatusCode,
+			body:       strings.TrimSpace(string(raw)),
+		}
 	}
 	var res ExecInspectResult
 	if err := json.Unmarshal(raw, &res); err != nil {

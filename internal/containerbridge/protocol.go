@@ -2,6 +2,7 @@ package containerbridge
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -156,13 +157,16 @@ func YamuxConfig() *yamux.Config {
 	return cfg
 }
 
+// WriteJSONLine encodes v as a single newline-terminated JSON line with HTML escaping disabled
+// so valid payloads rich in `<`, `>`, `&` (such as 256 KiB --spec-stdin requests) never bloat 6x.
 func WriteJSONLine(w io.Writer, v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	b = append(b, '\n')
-	_, err = w.Write(b)
+	_, err := w.Write(buf.Bytes())
 	return err
 }
 

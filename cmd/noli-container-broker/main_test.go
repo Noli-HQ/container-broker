@@ -349,3 +349,50 @@ func TestExecStdioSpecStdin240KiBAndSecretFreeBrokerReject(t *testing.T) {
 		t.Fatalf("expected 240 KiB spec to pass control line cap and return not_attached, got %q", errBuf.String())
 	}
 }
+
+func TestExecStdioSpecStdin240KiBHTMLCharsNotBloated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix control socket test helper")
+	}
+	dir, err := os.MkdirTemp("/tmp", "noli-cli-html-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	realSock := filepath.Join(dir, "real-html.sock")
+	broker := containerbroker.NewBroker("test", realSock, "", "/nonexistent")
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	defer srvCancel()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = broker.Serve(srvCtx)
+	}()
+	for range 50 {
+		if _, err := os.Stat(realSock); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// ~240 KiB of `<>&` characters: standard json.Marshal would HTML-escape them 6x (~1.44 MiB),
+	// blowing past the 512 KiB broker control line limit. SetEscapeHTML(false) keeps it ~240 KiB.
+	htmlRich := strings.Repeat("<>&", 80*1024)
+	spec := `{"env":["HTML=` + htmlRich + `"],"cmd":["/bin/true"]}` + "\n"
+	var out, errBuf bytes.Buffer
+	rc := runExecStdioIO(
+		[]string{"--control", realSock, "--thread", "unattached-html", "--spec-stdin"},
+		strings.NewReader(spec),
+		&out,
+		&errBuf,
+	)
+	srvCancel()
+	<-srvDone
+	if rc != 125 {
+		t.Fatalf("expected rc 125 (not_attached) for 240 KiB <>& spec, got %d stderr=%q", rc, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "not_attached") {
+		t.Fatalf("expected 240 KiB <>& spec to pass control line cap without 6x HTML-escape bloat, got %q", errBuf.String())
+	}
+}

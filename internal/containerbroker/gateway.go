@@ -28,6 +28,8 @@ type GatewayProxy struct {
 	// Test hook to override upstream transport (e.g. httptest.NewTLSServer's client transport).
 	UpstreamTransport http.RoundTripper
 
+	customOnce    sync.Once
+	customClient  *http.Client
 	publicOnce    sync.Once
 	publicClient  *http.Client
 	privateOnce   sync.Once
@@ -36,12 +38,15 @@ type GatewayProxy struct {
 
 func (gp *GatewayProxy) clientForUpstream(allowPrivate bool) *http.Client {
 	if gp.UpstreamTransport != nil {
-		return &http.Client{
-			Transport: gp.UpstreamTransport,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		gp.customOnce.Do(func() {
+			gp.customClient = &http.Client{
+				Transport: wrapTransportWithCloseNotify(gp.UpstreamTransport),
+				CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+		})
+		return gp.customClient
 	}
 	if allowPrivate {
 		gp.privateOnce.Do(func() {
@@ -49,14 +54,14 @@ func (gp *GatewayProxy) clientForUpstream(allowPrivate bool) *http.Client {
 			if dialer == nil {
 				dialer = containerbridge.NewPrivateAllowedPinnedDialer(15*time.Second, nil)
 			}
-			tr := &http.Transport{
+			tr := wrapTransportWithCloseNotify(&http.Transport{
 				DialContext:         dialer.DialContext,
 				DisableCompression:  true,
 				ForceAttemptHTTP2:   false,
 				MaxIdleConns:        16,
 				IdleConnTimeout:     60 * time.Second,
 				TLSHandshakeTimeout: 15 * time.Second,
-			}
+			})
 			gp.privateClient = &http.Client{
 				Transport: tr,
 				CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -72,14 +77,14 @@ func (gp *GatewayProxy) clientForUpstream(allowPrivate bool) *http.Client {
 		if dialer == nil {
 			dialer = containerbridge.NewPinnedDialer(15*time.Second, nil)
 		}
-		tr := &http.Transport{
+		tr := wrapTransportWithCloseNotify(&http.Transport{
 			DialContext:         dialer.DialContext,
 			DisableCompression:  true,
 			ForceAttemptHTTP2:   false,
 			MaxIdleConns:        32,
 			IdleConnTimeout:     60 * time.Second,
 			TLSHandshakeTimeout: 15 * time.Second,
-		}
+		})
 		gp.publicClient = &http.Client{
 			Transport: tr,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {

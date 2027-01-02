@@ -375,4 +375,24 @@ func TestConfinedRootRequiredZeroAndEmptyJSONFields(t *testing.T) {
 	if !strings.Contains(partialLine, `"eof":false`) || !strings.Contains(partialLine, `"bytes_read":1`) || !strings.Contains(partialLine, `"total_size":2`) {
 		t.Fatalf("partial fs_read JSON header missing required fields: %s", partialLine)
 	}
+
+	// 4. Error-path Readdir responses must serialize "entries":[] and NEVER "entries":null.
+	for _, tc := range []FSReaddirRequest{
+		{Path: "does-not-exist"},
+		{Path: "empty.txt"},
+		{Path: "../escape"},
+	} {
+		errResp := cr.Readdir(tc)
+		if errResp.OK {
+			t.Fatalf("expected error for Readdir(%+v)", tc)
+		}
+		rawErr, err := json.Marshal(errResp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(rawErr)
+		if strings.Contains(s, `"entries":null`) || !strings.Contains(s, `"entries":[]`) {
+			t.Fatalf("error Readdir(%+v) emitted null entries instead of []: %s", tc, s)
+		}
+	}
 }

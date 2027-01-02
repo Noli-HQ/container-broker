@@ -217,13 +217,13 @@ func handleFSStream(
 	case containerbridge.StreamKindFSReaddir:
 		var req containerbridge.FSReaddirRequest
 		if err := containerbridge.ReadJSONLine(stBR, 64*1024, &req); err != nil {
-			_ = containerbridge.WriteJSONLine(st, containerbridge.FSReaddirResponse{OK: false, ErrorCode: "invalid_request", Error: err.Error()})
+			_ = containerbridge.WriteJSONLine(st, containerbridge.FSReaddirResponse{OK: false, ErrorCode: "invalid_request", Error: err.Error(), Entries: []containerbridge.FSDirEntry{}})
 			return
 		}
 		_ = st.SetReadDeadline(time.Time{})
 		cr := roots[req.Root]
 		if cr == nil {
-			_ = containerbridge.WriteJSONLine(st, containerbridge.FSReaddirResponse{OK: false, ErrorCode: "unknown_root", Error: "unknown root: " + req.Root})
+			_ = containerbridge.WriteJSONLine(st, containerbridge.FSReaddirResponse{OK: false, ErrorCode: "unknown_root", Error: "unknown root: " + req.Root, Entries: []containerbridge.FSDirEntry{}})
 			return
 		}
 		_ = containerbridge.WriteJSONLine(st, cr.Readdir(req))
